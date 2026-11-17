@@ -345,9 +345,8 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
     def _write(acted: str | None = None, **kw):
         row.update(kw)
         row["latency_ms"] = int((time.monotonic() - t0) * 1000)
-        acted = acted or row.get("choice")
-        if acted in ("proceed", "cheaper_lane") and not row.get("test") and row["est_cost_cents"]:
-            row["committed_cents"] = row["est_cost_cents"]  # counts toward the $5 cap
+        # t3123s12587 (Chris 11/17): estimates are a pre-check only; committed_cents stays None and
+        # only logged actual cost_cents counts toward the cap.
         log_run(dec_path, dict(row))
 
     def _out(**kw):
@@ -364,7 +363,8 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
                            **{k: out[k] for k in ("action", "reason", "gate")}})
         return out
 
-    # $5 hard cap (Chris kept it, t3082s12374): before any Jev call, every decision type, beats a green.
+    # Hard cap (t3082s12374; $15 per t3122u; actual cost only per t3123s12587): before any Jev call, every
+    # decision type, beats a green. The estimate still pre-checks against what is left.
     spent = _cost.spent_cents(dec_path, window)
     est = row["est_cost_cents"] or 0.0
     remaining = cap_cents - spent

@@ -1,8 +1,9 @@
 """Jev spend tracking and the $5 hard cap (2026-11-16 Engineer, Chris green t3082s12374).
 
-Spend in the window = sum of cost_cents (what each Jev call cost, from r.usage) plus
-committed_cents (the estimate a bot passed for a step the gate let through) over decisions.jsonl
-rows whose ts falls in the window. Window default: the calendar month in America/New_York.
+Spend in the window = sum of logged actual cost_cents (what each Jev call cost, from r.usage) over
+decisions.jsonl rows whose ts falls in the window. Since 2026-11-17 (Chris t3123s12587) a bot's
+estimate (est_cost_cents) is only a pre-check against the remaining cap and is never booked as
+spent; old committed_cents values in the log are ignored. Window default: the calendar month in America/New_York.
 """
 from __future__ import annotations
 
@@ -68,10 +69,9 @@ def spent_cents(dec_path: Path, window: str = DEFAULT_WINDOW, now: datetime | No
             t = parse_ts(r.get("ts"))
             if t is None or t < start:
                 continue
-        for k in ("cost_cents", "committed_cents"):
-            n = _num(r.get(k))
-            if n and n > 0:
-                total += n
+        n = _num(r.get("cost_cents"))
+        if n and n > 0:
+            total += n
     return total
 
 

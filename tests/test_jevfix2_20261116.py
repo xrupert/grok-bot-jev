@@ -201,11 +201,10 @@ class T4CostCap(Enforce):
         self.assertEqual(json.loads(out)["choice"], "ask_chris")
         _, out, _ = self.call(cg(est_cost_cents=40), _fake_result("coding", 0.9))
         self.assertEqual(json.loads(out)["choice"], "proceed")
-        self.assertEqual(self.decisions()[-1]["committed_cents"], 40)
-        # committed 40 now counts: 490 spent, 20 more is over the remaining 10
-        with mock.patch.object(router, "system_one", side_effect=AssertionError("Jev called")):
-            _, out, _ = self.run_cli(cg(est_cost_cents=20))
-        self.assertEqual(json.loads(out)["choice"], "ask_chris")
+        # t3123s12587 (Chris 11/17): estimates are a pre-check only, never booked as spent
+        self.assertIsNone(self.decisions()[-1]["committed_cents"])
+        _, out, _ = self.call(cg(est_cost_cents=40), _fake_result("coding", 0.9))
+        self.assertEqual(json.loads(out)["choice"], "proceed")
 
     def test_window_and_corrections(self):
         p = Path(self.tmp.name) / "d.jsonl"
@@ -216,8 +215,9 @@ class T4CostCap(Enforce):
             json.dumps({"event": "correction", "cost_cents": 50, "ts": "2026-11-04T10:00:00+00:00"}),
             "not json", ""]))
         now = datetime(2026, 11, 16, 15, 0, tzinfo=timezone.utc)
-        self.assertAlmostEqual(cost.spent_cents(p, "calendar_month_et", now), 3.5)
-        self.assertAlmostEqual(cost.spent_cents(p, "all", now), 102.5)
+        # committed_cents (old estimate rows) no longer count (t3123s12587)
+        self.assertAlmostEqual(cost.spent_cents(p, "calendar_month_et", now), 1.5)
+        self.assertAlmostEqual(cost.spent_cents(p, "all", now), 100.5)
 
     def test_test_rows_do_not_commit(self):
         _, out, _ = self.call({**cg(est_cost_cents=40), "test": True}, _fake_result("coding", 0.9))
