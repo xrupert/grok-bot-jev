@@ -61,6 +61,36 @@ def greens_main(args: list[str]) -> int:
     return EXIT_OK
 
 
+HANDOFF_USAGE = """Usage:
+  python -m src.cli handoff --from <your bot> --to <target bot> --job "<what you handed off>" [--path <file>]
+Logging only (Chris standing green t3294s13298): writes one decisions row, never blocks, no Jev call, $0."""
+
+
+def handoff_main(args: list[str]) -> int:
+    """2026-11-20 Engineer: log a bot-to-bot handoff. Logging only, never an approval gate."""
+    from datetime import datetime, timezone
+    from src.config import resolve_decisions_path
+    from src.logger import log_run
+    vals = {k: _opt(args, f"--{k}").strip() for k in ("from", "to", "job", "path")}
+    missing = [f"--{k}" for k in ("from", "to", "job") if not vals[k]]
+    if missing:
+        print(f"jev-cli handoff: missing {', '.join(missing)}\n{HANDOFF_USAGE}", file=sys.stderr)
+        return EXIT_USAGE
+    row = {"ts": datetime.now(timezone.utc).isoformat(), "caller": vals["from"], "decision_type": "handoff",
+           "action": "handoff", "target": vals["to"], "job": vals["job"][:500], "path": vals["path"],
+           "choice": "logged", "acted_on": "log_only", "mode": "log_only", "green": "t3294s13298",
+           "cost_cents": 0, "latency_ms": 0, "error": "", "written_by": "jev-cli"}
+    log_run(resolve_decisions_path(router_load_config()), row)
+    print(json.dumps({"logged": True, "decision_type": "handoff", "caller": row["caller"],
+                      "target": row["target"], "ts": row["ts"]}))
+    return EXIT_OK
+
+
+def router_load_config():
+    from src import router
+    return router.load_config()
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     if not argv:
@@ -68,6 +98,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
     if argv[0] == "greens":
         return greens_main(argv[1:])
+    if argv[0] == "handoff":
+        return handoff_main(argv[1:])
     try:
         state = json.loads(argv[0])
         if not isinstance(state, dict):
