@@ -201,8 +201,9 @@ class T4CostCap(Enforce):
         self.assertEqual(json.loads(out)["choice"], "ask_chris")
         _, out, _ = self.call(cg(est_cost_cents=40), _fake_result("coding", 0.9))
         self.assertEqual(json.loads(out)["choice"], "proceed")
-        # t3123s12587 (Chris 11/17): estimates are a pre-check only, never booked as spent
-        self.assertIsNone(self.decisions()[-1]["committed_cents"])
+        # t3123s12587: estimates are a pre-check only, never booked as spent
+        # committed_cents is the actual cost this row counts (0 when the fake result has no usage)
+        self.assertEqual(self.decisions()[-1]["committed_cents"], 0)
         _, out, _ = self.call(cg(est_cost_cents=40), _fake_result("coding", 0.9))
         self.assertEqual(json.loads(out)["choice"], "proceed")
 
@@ -223,7 +224,7 @@ class T4CostCap(Enforce):
         _, out, _ = self.call({**cg(est_cost_cents=40), "test": True}, _fake_result("coding", 0.9))
         row = self.decisions()[-1]
         self.assertTrue(row["test"])
-        self.assertIsNone(row["committed_cents"])
+        self.assertEqual(row["committed_cents"], 0)
 
 
 class T5CostTracking(Enforce):

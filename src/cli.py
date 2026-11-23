@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sys
 
-from src.router import CreativeQCError, GoalError, route_task, write_error_row
+from src.router import CreativeQCError, GoalError, InputError, route_task, write_error_row
 from src.secrets import MissingKeyError
 
 # Exit codes (2026-11-12 Engineer): nonzero never means proceed.
@@ -20,10 +20,16 @@ Ids: t123u, t123s456, chris-YYYYMMDD-HHMM-slug, logan-..., standing-t123u-..., t
 Appends one line to config/greens.yaml (append-only). Free text and placeholders are rejected."""
 
 
+REQUIRED_FIELDS = "required fields: caller, action, goal"
+INPUT_ERRORS = ("bad_input", "goal_required", "caller_required", "action_required")
+
+
 def _fail(code: int, error: str, msg: str, state: dict | None = None) -> int:
     dtype = (state or {}).get("decision_type")
     choice = {"needs_approval": "ask_chris", "creative_qc": "human"}.get(dtype, "hold")
     print(f"jev-cli: {msg}", file=sys.stderr)
+    if error in INPUT_ERRORS:
+        print(f"jev-cli: {REQUIRED_FIELDS}", file=sys.stderr)
     payload = {"error": error, "choice": choice, "jev_used": False, "exit_code": code}
     if dtype == "creative_qc":
         payload.update(decision="human", reason=error.split(":")[0], decision_type="creative_qc")
@@ -76,10 +82,15 @@ def handoff_main(args: list[str]) -> int:
     if missing:
         print(f"jev-cli handoff: missing {', '.join(missing)}\n{HANDOFF_USAGE}", file=sys.stderr)
         return EXIT_USAGE
-    row = {"ts": datetime.now(timezone.utc).isoformat(), "caller": vals["from"], "decision_type": "handoff",
-           "action": "handoff", "target": vals["to"], "job": vals["job"][:500], "path": vals["path"],
+    from src.callers import canonical_caller
+    from src.cost import stamp_committed
+    row = {"ts": datetime.now(timezone.utc).isoformat(), "caller": canonical_caller(vals["from"]),
+           "decision_type": "handoff",
+           "action": "handoff", "target": canonical_caller(vals["to"]), "job": vals["job"][:500],
+           "path": vals["path"],
            "choice": "logged", "acted_on": "log_only", "mode": "log_only", "green": "t3294s13298",
            "cost_cents": 0, "latency_ms": 0, "error": "", "written_by": "jev-cli"}
+    stamp_committed(row)
     log_run(resolve_decisions_path(router_load_config()), row)
     print(json.dumps({"logged": True, "decision_type": "handoff", "caller": row["caller"],
                       "target": row["target"], "ts": row["ts"]}))
@@ -111,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
         out = route_task(state)
     except GoalError as exc:
         return _fail(EXIT_USAGE, "goal_required", str(exc), state)
+    except InputError as exc:
+        return _fail(EXIT_USAGE, exc.error, str(exc), state)
     except CreativeQCError as exc:  # row already written; decision human (fail closed)
         code = EXIT_KEY_MISSING if exc.err == "key_missing" else EXIT_JEV_ERROR
         print(f"jev-cli: creative_qc Jev call failed ({type(exc.cause).__name__}); decision human", file=sys.stderr)
@@ -123,6 +136,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # API error, timeout
         err = "jev_timeout" if "timeout" in type(exc).__name__.lower() else "jev_error"
         return _fail(EXIT_JEV_ERROR, err, f"Jev call failed ({type(exc).__name__})", state)
+    if out.get("warning") == "missing_action":
+        print(f"jev-cli: warning: missing action ({REQUIRED_FIELDS}); soft mode, not rejected",
+              file=sys.stderr)
     print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
     return EXIT_OK
 

@@ -152,7 +152,7 @@ class TLedger(QC):
         self.assertEqual(row["written_by"], "jev-cli")
         self.assertEqual(row["verdict"], {"choice": "pass", "confidence": 0.95})
         self.assertNotIn("text", json.dumps(row.get("action", "")))
-        self.assertIsNone(row.get("committed_cents"))
+        self.assertAlmostEqual(row.get("committed_cents"), row["cost_cents"])
 
     def test_cost_counts_toward_cap(self):
         from src import cost

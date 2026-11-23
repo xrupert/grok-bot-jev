@@ -41,3 +41,15 @@ The Python router normalizes state, defines the Jev choice/noul/score questions,
 ## Failure behavior
 
 If the router is disabled, bypassed, or unavailable, the safe integration fallback is to return to the normal Grok Bot path rather than inventing a decision. Account and irreversible actions still require human confirmation.
+
+## Required fields and the spend cap (2026-11-23)
+
+`caller` and `goal` are required on the fleet gate. `action` is required in `required_fields:
+enforce` and warn-only in the default `soft` mode, so existing routines that omit it keep
+working. On `bad_input` or a missing required field the CLI prints `required fields: caller,
+action, goal`.
+
+The hard cap sums actual `cost_cents` only. New rows also write `committed_cents` as the amount
+counted toward the cap (actual cost, or 0). Caller aliases are normalized on write. The 11/20
+Abathur handoff backfill is tagged in `config/backfill-tags.jsonl` without editing the ledger.
+Details: [ledger.md](ledger.md).

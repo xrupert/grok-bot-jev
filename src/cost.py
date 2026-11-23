@@ -1,9 +1,17 @@
-"""Jev spend tracking and the $5 hard cap (2026-11-16 Engineer, Chris green t3082s12374).
+"""Jev spend tracking and the hard cap (2026-11-16 Engineer, Chris greens t3082s12374, t3123s12587).
 
-Spend in the window = sum of logged actual cost_cents (what each Jev call cost, from r.usage) over
-decisions.jsonl rows whose ts falls in the window. Since 2026-11-17 (Chris t3123s12587) a bot's
-estimate (est_cost_cents) is only a pre-check against the remaining cap and is never booked as
-spent; old committed_cents values in the log are ignored. Window default: the calendar month in America/New_York.
+The cap counts actual cost_cents only: the sum of logged Jev-call cost_cents (from r.usage) over
+decisions.jsonl rows whose ts falls in the window. Estimates (est_cost_cents / budget_cents_cap)
+are a pre-check against what is left and are never booked as spent (Chris t3123s12587, 11/17).
+
+committed_cents on each new row is the amount that row counts toward the cap, which is the actual
+cost_cents when present and 0 otherwise. Summing committed_cents of rows written after this change
+equals what the cap counted. Historical committed_cents from 11/16-11/17 were bot estimates
+(typically 5c or 50c) and are ignored by spent_cents; that is why D:554 on 11/17 12:46 PM ET
+reported 8.9490c left of a 500c cap after spending cost_cents 26.051040 + old committed 465.0 =
+491.051040, while a November sum of cost_cents alone is about 26.8c.
+
+Window default: the calendar month in America/New_York. Live cap is $15 (1500c) since t3122u.
 """
 from __future__ import annotations
 
@@ -99,6 +107,19 @@ def cost_from_usage(usage: Any, cfg: dict[str, Any]) -> tuple[float | None, dict
     rout = float(c.get("usd_per_mtok_output", DEFAULT_USD_PER_MTOK_OUT))
     usd = (tin or 0) * rin / 1e6 + (tout or 0) * rout / 1e6
     return round(usd * 100, 6), u, ""
+
+
+
+def committed_cents_for_row(cost_cents: Any) -> float:
+    """Amount this row counts toward the cap: actual cost_cents, else 0. Never an estimate."""
+    n = _num(cost_cents)
+    return n if n and n > 0 else 0.0
+
+
+def stamp_committed(row: dict[str, Any]) -> dict[str, Any]:
+    """Write committed_cents on a ledger row before it is appended."""
+    row["committed_cents"] = committed_cents_for_row(row.get("cost_cents"))
+    return row
 
 
 def cap_settings(cfg: dict[str, Any]) -> tuple[float, str]:

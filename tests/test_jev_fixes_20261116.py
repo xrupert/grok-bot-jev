@@ -11,7 +11,7 @@ import os
 import unittest
 from unittest import mock
 
-from src import router, secrets
+from src import cli, router, secrets
 from tests.test_cli_harness import Base, _fake_result
 
 KEY = "TYPESAFE_API_KEY"
@@ -107,6 +107,7 @@ class TestPrecheck(Base):
         self.assertEqual(row["acted_on"], "old")  # log_only
 
     def test_missing_caller_skips_call(self):
+        # 2026-11-23: missing caller is a hard reject (exit 2, caller_required), not a precheck skip.
         for caller in (None, "", "  ", "unknown"):
             with mock.patch.object(router, "key_present", return_value=True), \
                  mock.patch.object(router, "system_one", side_effect=AssertionError("Jev called")):
@@ -114,8 +115,9 @@ class TestPrecheck(Base):
                 if caller is not None:
                     st["caller"] = caller
                 rc, out, err = self.run_cli(st)
-            self.assertEqual(rc, 0, (caller, err))
-            self.assertEqual(self.decisions()[-1]["error"], "precheck:caller_missing")
+            self.assertEqual(rc, cli.EXIT_USAGE, (caller, err))
+            self.assertEqual(self.decisions()[-1]["error"], "caller_required")
+            self.assertIn("required fields: caller, action, goal", err)
 
     def test_precheck_miss_enforce_fails_closed(self):
         self.cfg["gate"] = "enforce"

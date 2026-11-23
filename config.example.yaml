@@ -29,9 +29,16 @@ limits:
   max_retries_same_error: 1
   jev_timeout_s: 3  # wall-clock limit on the Jev call; timeout fails closed
 
-# $5 hard cap (Primo's, kept by Chris 11/16). Spend = cost_cents of Jev calls + committed_cents
-# (est_cost_cents/budget_cents_cap of steps the gate let through) in the window. At or over cap, or
-# when a call's estimate is over what is left: ask_chris, reason cost_cap.
+# required_fields: soft (default) | enforce.
+# caller and goal are always required on costly_action_gate and needs_approval.
+# action is warn-only in soft mode (several live bots omit it). enforce rejects a missing action.
+required_fields: soft
+
+# The cap counts actual cost_cents only (Chris t3123s12587). Estimates pre-check against what is
+# left but are never booked. committed_cents on each new row is the amount that row counts toward
+# the cap (actual cost, or 0). Old 11/16-11/17 committed_cents values were estimates and are ignored.
+# At or over cap, or when a call's estimate is over what is left: ask_chris, reason cost_cap.
+# This example keeps the original $5 figure; the live box cap is $15 (t3122u). See docs/ledger.md.
 cost:
   cap_cents: 500
   window: calendar_month_et  # calendar_month_et | rolling_30d | all

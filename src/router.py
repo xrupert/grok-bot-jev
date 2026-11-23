@@ -13,6 +13,8 @@ from src import greens as _greens
 from src.logger import log_run
 from src import secrets as _secrets
 from src.secrets import MissingKeyError
+from src.callers import canonical_caller
+from src.cost import stamp_committed
 
 
 BYPASS_MARKERS = ("bypass jev", "bypass jev:", "no jev")
@@ -166,6 +168,14 @@ class GoalError(ValueError):
     pass
 
 
+class InputError(ValueError):
+    """Missing caller or (in enforce mode) action. .error is the ledger/CLI error code."""
+
+    def __init__(self, error: str, message: str = ""):
+        super().__init__(message or error)
+        self.error = error
+
+
 ACTION_TO_CHOICE = {
     "proceed_full": "proceed", "allow_subagent": "proceed",
     "reuse_cache": "cheaper_lane", "run_deterministic": "cheaper_lane",
@@ -186,6 +196,21 @@ def extract_goal(state: dict[str, Any]) -> str:
         if isinstance(v, str) and v.strip():
             return v.strip()
     raise GoalError("goal is required: set context.goal (or goal) to a non-empty string under 300 chars")
+
+
+def extract_action(state: dict[str, Any]) -> str:
+    ctx = state.get("context") if isinstance(state.get("context"), dict) else {}
+    for v in (ctx.get("action"), state.get("action")):
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def required_fields_mode(cfg: dict[str, Any] | None) -> str:
+    """soft (default): warn on missing action, still run. enforce: reject missing action.
+    caller and goal are always required on costly_action_gate and needs_approval."""
+    v = str((cfg or {}).get("required_fields") or "soft").strip().lower()
+    return v if v in ("soft", "enforce") else "soft"
 
 
 def _more_cautious(a: str, b: str) -> str:
@@ -279,7 +304,7 @@ def base_row(state: dict[str, Any], gate: str = "") -> dict[str, Any]:
     if dtype not in DECISION_TYPES:
         dtype = "costly_action_gate"
     row = {
-        "caller": state.get("caller") or "unknown", "decision_type": dtype,
+        "caller": canonical_caller(state.get("caller")) or "unknown", "decision_type": dtype,
         "action": ctx.get("action") or state.get("action") or "", "input_hash": _input_hash(state),
         "choice": None, "confidence": None, "mode": gate, "acted_on": None,
         "green": str(ctx.get("green") or state.get("green") or "").strip(), "outcome": None,
@@ -287,7 +312,7 @@ def base_row(state: dict[str, Any], gate: str = "") -> dict[str, Any]:
         # jevfix2
         "reason": "", "green_status": None, "green_id": None, "model": None, "usage": None,
         "cost_reason": "no_jev_call", "est_cost_cents": _cost.request_estimate_cents(state),
-        "committed_cents": None, "written_by": "jev-cli",
+        "committed_cents": 0, "written_by": "jev-cli",
     }
     if _is_test(state):
         row["test"] = True
@@ -301,6 +326,7 @@ def write_error_row(state: dict[str, Any], error: str, choice: str | None = None
         dec_path = resolve_decisions_path(cfg)
         row = base_row(state if isinstance(state, dict) else {}, "")
         row.update(error=error, reason=error, acted_on="fail_closed", choice=choice, latency_ms=0)
+        stamp_committed(row)
         log_run(dec_path, row)
     except Exception:
         pass  # never mask the original error
@@ -320,6 +346,19 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
         write_error_row(state, "goal_required",
                         "ask_chris" if state.get("decision_type") == "needs_approval" else "hold")
         raise
+    fields_mode = required_fields_mode(cfg)
+    if not caller_present(state):
+        write_error_row(state, "caller_required",
+                        "ask_chris" if state.get("decision_type") == "needs_approval" else "hold")
+        raise InputError("caller_required",
+                         "caller is required: set caller to your bot name (not empty or 'unknown')")
+    action_val = extract_action(state)
+    missing_action = not action_val
+    if missing_action and fields_mode == "enforce":
+        write_error_row(state, "action_required",
+                        "ask_chris" if state.get("decision_type") == "needs_approval" else "hold")
+        raise InputError("action_required",
+                         "action is required: set context.action (or action)")
     log_path = resolve_log_path(cfg)
     ctx = state.get("context") if isinstance(state.get("context"), dict) else {}
     floor, conf_min = thresholds(cfg)
@@ -345,14 +384,19 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
     def _write(acted: str | None = None, **kw):
         row.update(kw)
         row["latency_ms"] = int((time.monotonic() - t0) * 1000)
-        # t3123s12587 (Chris 11/17): estimates are a pre-check only; committed_cents stays None and
-        # only logged actual cost_cents counts toward the cap.
+        # t3123s12587: estimates are a pre-check only; committed_cents is the actual cost
+        # this row counts toward the cap (0 when there was no Jev cost).
+        if missing_action:
+            row["warning"] = "missing_action"
+        stamp_committed(row)
         log_run(dec_path, dict(row))
 
     def _out(**kw):
         base = {"mode": cfg.get("mode"), "gate": gate, "jev_used": False, "details": {},
                 "jev_choice": None, "confidence": None, "green_status": gstatus}
         base.update(kw)
+        if missing_action:
+            base["warning"] = "missing_action"
         return base
 
     if gate == "off":
@@ -420,6 +464,8 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
         choice, acted_on = baseline, "old"
     out.update({"gate": gate, "choice": choice, "jev_choice": jev_choice, "confidence": conf,
                 "acted_on": acted_on, "gate_reason": reason, "green_status": gstatus})
+    if missing_action:
+        out["warning"] = "missing_action"
     _write(choice, choice=jev_choice, confidence=conf, acted_on=acted_on, reason=reason,
            model=meta.get("model"), usage=usage, cost_cents=cents, cost_reason=creason or "")
     return out
@@ -512,6 +558,7 @@ def route_creative_qc(state: dict[str, Any], cfg: dict[str, Any], dec_path) -> d
     def _done(decision: str, reason: str, acted: str, jev_used: bool = False, **kw) -> dict[str, Any]:
         row.update(choice=decision, reason=reason, acted_on=acted, **kw)
         row["latency_ms"] = int((time.monotonic() - t0) * 1000)
+        stamp_committed(row)
         log_run(dec_path, dict(row))
         log_run(log_path, {"event": "creative_qc", "caller": row["caller"], "goal": goal,
                            "item_id": item, "decision": decision, "reason": reason, "gate": gate})
