@@ -18,6 +18,12 @@ from src.cost import stamp_committed
 
 
 BYPASS_MARKERS = ("bypass jev", "bypass jev:", "no jev")
+# Bound TypeSafe state strings so a huge goal/prior_error cannot trip HTTP 400
+# max_tokens_exceeded (32k tokens for state + one question). 8000 chars is well
+# under that and above any legitimate routing goal.
+JEV_STATE_STR_MAX = 8000
+JEV_ERROR_MAX = 400
+_JEV_STATE_STR_FIELDS = ("goal", "cached_note", "prior_error", "constraints")
 
 
 def _bypassed(state: dict[str, Any]) -> bool:
@@ -26,6 +32,57 @@ def _bypassed(state: dict[str, Any]) -> bool:
         for k in ("goal", "raw", "user_message", "notes")
     ).lower()
     return any(m in raw for m in BYPASS_MARKERS)
+
+
+def bound_jev_state(jstate: dict[str, Any]) -> dict[str, Any]:
+    """Copy jstate and cap the string fields TypeSafe receives."""
+    out = dict(jstate)
+    for k in _JEV_STATE_STR_FIELDS:
+        v = out.get(k)
+        if isinstance(v, str) and len(v) > JEV_STATE_STR_MAX:
+            out[k] = v[:JEV_STATE_STR_MAX]
+    return out
+
+
+def _redact_secrets(text: str) -> str:
+    import re
+    return re.sub(r"(?i)(api[_-]?key|token|secret|bearer|authorization)\s*[:=]\s*\S+", r"\1=***", text)
+
+
+def _typesafe_detail(exc: BaseException) -> str:
+    """Pull a short, non-secret reason out of a TypeSafe API error body."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        detail = body.get("detail")
+        if isinstance(detail, dict) and isinstance(detail.get("error_type"), str):
+            return detail["error_type"].strip()[:200]
+        for key in ("error", "message"):
+            val = body.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:200]
+        if isinstance(detail, str) and detail.strip():
+            return detail.strip()[:200]
+    return ""
+
+
+def format_jev_error(exc: BaseException) -> str:
+    """Ledger/CLI error tag. Timeouts stay jev_timeout; API errors keep the class and a short reason."""
+    if isinstance(exc, MissingKeyError):
+        return "key_missing"
+    timed_out = isinstance(exc, (JevTimeout, TimeoutError)) or "timeout" in type(exc).__name__.lower()
+    if timed_out:
+        return "jev_timeout"
+    parts = [f"jev_error:{type(exc).__name__}"]
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        parts.append(str(status))
+    detail = _typesafe_detail(exc)
+    if detail and detail not in " ".join(parts):
+        parts.append(detail)
+    rid = getattr(exc, "request_id", None)
+    if isinstance(rid, str) and rid.strip():
+        parts.append(f"request_id={rid.strip()[:80]}")
+    return _redact_secrets(" ".join(parts))[:JEV_ERROR_MAX]
 
 
 def _jev_route(state: dict[str, Any], cfg: dict[str, Any], log_path) -> dict[str, Any]:
@@ -49,6 +106,7 @@ def _jev_route(state: dict[str, Any], cfg: dict[str, Any], log_path) -> dict[str
         "sources_found": int(state.get("sources_found") or 0),
         "constraints": state.get("constraints") or "",
     }
+    jstate = bound_jev_state(jstate)
 
     questions = {
         "intent": Choice(
@@ -447,8 +505,7 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
         _write(error="key_missing", acted_on="fail_closed", choice=fail_choice, reason="key_missing")
         raise
     except Exception as exc:
-        timed_out = isinstance(exc, (JevTimeout, TimeoutError)) or "timeout" in type(exc).__name__.lower()
-        err = "jev_timeout" if timed_out else f"jev_error:{type(exc).__name__}"
+        err = format_jev_error(exc)
         _write(error=err, acted_on="fail_closed", choice=fail_choice, reason=err.split(":")[0],
                cost_reason="jev_call_failed")
         raise
@@ -587,11 +644,7 @@ def route_creative_qc(state: dict[str, Any], cfg: dict[str, Any], dec_path) -> d
     try:
         r = system_one(jstate, qc_questions(), model=cfg.get("model") or "jev-latest", timeout_s=timeout_s)
     except Exception as exc:
-        timed_out = isinstance(exc, (JevTimeout, TimeoutError)) or "timeout" in type(exc).__name__.lower()
-        if isinstance(exc, MissingKeyError):
-            err = "key_missing"
-        else:
-            err = "jev_timeout" if timed_out else f"jev_error:{type(exc).__name__}"
+        err = format_jev_error(exc)
         out = _done(QC_FAIL, err.split(":")[0], "fail_closed", error=err, cost_reason="jev_call_failed")
         raise CreativeQCError(exc, err, out) from exc
 

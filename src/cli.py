@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sys
 
-from src.router import CreativeQCError, GoalError, InputError, route_task, write_error_row
+from src.router import CreativeQCError, GoalError, InputError, format_jev_error, route_task, write_error_row
 from src.secrets import MissingKeyError
 
 # Exit codes (2026-11-12 Engineer): nonzero never means proceed.
@@ -134,8 +134,14 @@ def main(argv: list[str] | None = None) -> int:
                      f"{exc}. Failing closed; do not treat as proceed. "
                      "Fix: export TYPESAFE_API_KEY or restore it to the box keyring.", state)
     except Exception as exc:  # API error, timeout
-        err = "jev_timeout" if "timeout" in type(exc).__name__.lower() else "jev_error"
-        return _fail(EXIT_JEV_ERROR, err, f"Jev call failed ({type(exc).__name__})", state)
+        tagged = format_jev_error(exc)
+        err = "jev_timeout" if tagged == "jev_timeout" else ("key_missing" if tagged == "key_missing" else "jev_error")
+        msg = f"Jev call failed ({type(exc).__name__})"
+        if tagged not in ("jev_timeout", "key_missing", f"jev_error:{type(exc).__name__}"):
+            suffix = tagged.removeprefix(f"jev_error:{type(exc).__name__}").strip()
+            if suffix:
+                msg = f"{msg}: {suffix}"
+        return _fail(EXIT_JEV_ERROR, err, msg, state)
     if out.get("warning") == "missing_action":
         print(f"jev-cli: warning: missing action ({REQUIRED_FIELDS}); soft mode, not rejected",
               file=sys.stderr)
