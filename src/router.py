@@ -5,6 +5,7 @@ from typing import Any
 import hashlib
 import json
 import time
+from pathlib import Path
 
 from src.config import gate_mode, load_config, resolve_decisions_path, resolve_log_path
 from src.jev_client import DEFAULT_TIMEOUT_S, JevTimeout, system_one
@@ -372,6 +373,9 @@ def base_row(state: dict[str, Any], gate: str = "") -> dict[str, Any]:
         "cost_reason": "no_jev_call", "est_cost_cents": _cost.request_estimate_cents(state),
         "committed_cents": 0, "written_by": "jev-cli",
     }
+    job_id = str(ctx.get("job_id") or state.get("job_id") or "").strip()
+    if job_id:
+        row["job_id"] = job_id
     if _is_test(state):
         row["test"] = True
     return row
@@ -388,6 +392,78 @@ def write_error_row(state: dict[str, Any], error: str, choice: str | None = None
         log_run(dec_path, row)
     except Exception:
         pass  # never mask the original error
+
+
+
+def _history_green_id(row: dict[str, Any]) -> str:
+    raw = str(row.get("green_id") or row.get("green") or "").strip()
+    return raw.split()[0] if raw else ""
+
+
+def _history_job_id(row: dict[str, Any]) -> str:
+    ctx = row.get("context") if isinstance(row.get("context"), dict) else {}
+    return str(row.get("job_id") or ctx.get("job_id") or "").strip()
+
+
+def _history_action(row: dict[str, Any]) -> str:
+    ctx = row.get("context") if isinstance(row.get("context"), dict) else {}
+    return str(row.get("action") or ctx.get("action") or "").strip()
+
+
+def _is_stop_retry_hold(row: dict[str, Any]) -> bool:
+    reason = str(row.get("reason") or "")
+    return row.get("reason") == "green_but_stop_retry" or (
+        row.get("choice") == "hold" and "stop_retry" in reason
+    )
+
+
+def prior_same_error_count(dec_path, green_id, *, action=None, job_id=None,
+                           ignore_test=True) -> int:
+    """Count stop_retry holds for this green in decisions.jsonl, any caller.
+
+    Lookup runs only when the current action is retry or a job_id is present.
+    Empty greens and test rows are ignored. When job_id is set, the key is
+    (green_id, job_id). When it is not, only retry-action holds with no job_id
+    count, so a standing green cannot leak an earlier job into a new one.
+    """
+    green_key = str(green_id or "").strip().split()[0] if green_id else ""
+    if not green_key:
+        return 0
+    action = str(action or "").strip()
+    job_key = str(job_id or "").strip()
+    if action != "retry" and not job_key:
+        return 0
+    path = Path(dec_path)
+    if not path.is_file():
+        return 0
+    n = 0
+    try:
+        fh = path.open(encoding="utf-8")
+    except OSError:
+        return 0
+    with fh:
+        for line in fh:
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(r, dict):
+                continue
+            if ignore_test and r.get("test"):
+                continue
+            if _history_green_id(r) != green_key:
+                continue
+            if job_key:
+                if _history_job_id(r) != job_key:
+                    continue
+            else:
+                if _history_job_id(r):
+                    continue
+                if _history_action(r) != "retry":
+                    continue
+            if _is_stop_retry_hold(r):
+                n += 1
+    return n
 
 
 def route_task(state: dict[str, Any]) -> dict[str, Any]:
@@ -498,6 +574,20 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
     for k in ("cached_artifact", "prior_error", "same_error_count"):
         if k not in jstate and k in ctx:
             jstate[k] = ctx[k]
+    # Raise same_error_count from this green's ledger history (any caller) so a
+    # later seat cannot reset the count to 0 and skip a stop_retry hold.
+    job_id = state.get("job_id") or ctx.get("job_id") or ""
+    looked = prior_same_error_count(
+        dec_path,
+        gid or green,
+        action=action_val or ctx.get("action") or state.get("action"),
+        job_id=job_id,
+    )
+    try:
+        provided = int(jstate.get("same_error_count") or 0)
+    except (TypeError, ValueError):
+        provided = 0
+    jstate["same_error_count"] = max(provided, looked)
     fail_choice = "ask_chris" if dtype == "needs_approval" else "hold"
     try:
         out = _jev_route(jstate, cfg, log_path)
