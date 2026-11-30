@@ -4,6 +4,7 @@ from typing import Any
 
 import hashlib
 import json
+import tempfile
 import time
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from src import greens as _greens
 from src.logger import log_run
 from src import secrets as _secrets
 from src.secrets import MissingKeyError
-from src.callers import canonical_caller, is_test_caller
+from src.callers import canonical_caller
 from src.cost import stamp_committed
 
 
@@ -392,9 +393,6 @@ def base_row(state: dict[str, Any], gate: str = "") -> dict[str, Any]:
         row["job_id"] = job_id
     if _is_test(state):
         row["test"] = True
-    if is_test_caller(state.get("caller")):
-        row["test"] = True
-        row["test_origin"] = "router"
     return row
 
 
@@ -435,10 +433,8 @@ def _is_stop_retry_hold(row: dict[str, Any]) -> bool:
 
 
 def _is_router_test_row(row: dict[str, Any]) -> bool:
-    """True only when the router itself marked the row as a test run."""
-    if str(row.get("test_origin") or "").strip().lower() == "router":
-        return True
-    return is_test_caller(row.get("caller"))
+    """True only when the router itself stamped test_origin, not a free caller name."""
+    return str(row.get("test_origin") or "").strip().lower() == "router"
 
 
 def _iter_decision_rows(path: Path):
@@ -454,6 +450,79 @@ def _iter_decision_rows(path: Path):
                 continue
             if isinstance(r, dict):
                 yield r
+
+
+def _ledger_exists(path) -> bool:
+    """exists() that turns a permission-denied parent into HistoryLedgerError."""
+    try:
+        return Path(path).exists()
+    except OSError as exc:
+        raise HistoryLedgerError("history_unreadable", str(exc)) from exc
+
+
+def _log_run_resilient(path, data: dict[str, Any]) -> None:
+    """Write a decisions row; if the ledger parent is unreadable, try a fallback."""
+    path = Path(path)
+    try:
+        log_run(path, data)
+        return
+    except OSError:
+        fallbacks = [
+            path.parent.parent / path.name,
+            Path(tempfile.gettempdir()) / "jev-history-unreadable.jsonl",
+        ]
+        for fb in fallbacks:
+            try:
+                if fb.resolve() == path.resolve():
+                    continue
+            except OSError:
+                continue
+            try:
+                log_run(fb, data)
+                return
+            except OSError:
+                continue
+        # Fail closed already; do not crash the CLI if no path is writable.
+
+
+def history_lookup_ids(green: Any, registry: Any) -> tuple[list[str], bool]:
+    """Ids to look up in the green field, and whether standing scope applies.
+
+    Every id extract_ids finds is eligible. The call is one-shot if any of
+    those ids is a recorded one-shot green, so a standing id first or second
+    cannot flip the scope. Only an all-standing set of registered ids uses
+    standing (retry-or-job_id) scope.
+    """
+    ids = list(_greens.extract_ids(green) or [])
+    if not ids:
+        token = str(green or "").strip().split()[0] if green else ""
+        if token:
+            ids = [token]
+    greens = getattr(registry, "greens", {}) or {}
+    standing_map = getattr(registry, "standing", {}) or {}
+    oneshot = any(i in greens for i in ids)
+    standing_only = (not oneshot) and bool(ids) and any(i in standing_map for i in ids) and all(
+        i in standing_map or i in greens for i in ids
+    )
+    # unknown ids only -> one-shot (standing_only False). mix of standing + unknown
+    # is one-shot so an unregistered token cannot force standing scope.
+    if oneshot:
+        standing = False
+    elif standing_only:
+        standing = True
+    else:
+        standing = False
+    return ids, standing
+
+
+def max_prior_same_error_count(dec_path, green, registry, *, action=None, job_id=None) -> int:
+    ids, standing = history_lookup_ids(green, registry)
+    if not ids:
+        return 0
+    return max(
+        prior_same_error_count(dec_path, i, action=action, job_id=job_id, standing=standing)
+        for i in ids
+    )
 
 
 def prior_same_error_count(dec_path, green_id, *, action=None, job_id=None,
@@ -481,9 +550,16 @@ def prior_same_error_count(dec_path, green_id, *, action=None, job_id=None,
     if standing and action != "retry" and not job_key:
         return 0
     path = Path(dec_path)
-    if not path.exists():
+    try:
+        exists = _ledger_exists(path)
+        is_file = path.is_file() if exists else False
+    except HistoryLedgerError:
+        raise
+    except OSError as exc:
+        raise HistoryLedgerError("history_unreadable", str(exc)) from exc
+    if not exists:
         return 0
-    if not path.is_file():
+    if not is_file:
         raise HistoryLedgerError("history_unreadable", f"not a file: {path}")
     n = 0
     for r in _iter_decision_rows(path):
@@ -566,7 +642,7 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
         elif history_warning and not row.get("warning"):
             row["warning"] = history_warning
         stamp_committed(row)
-        log_run(dec_path, dict(row))
+        _log_run_resilient(dec_path, dict(row))
 
     def _out(**kw):
         base = {"mode": cfg.get("mode"), "gate": gate, "jev_used": False, "details": {},
@@ -588,7 +664,16 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
 
     # Hard cap (t3082s12374; $15 per t3122u; actual cost only per t3123s12587): before any Jev call, every
     # decision type, beats a green. The estimate still pre-checks against what is left.
-    spent = _cost.spent_cents(dec_path, window)
+    try:
+        spent = _cost.spent_cents(dec_path, window)
+    except OSError as exc:
+        reason = "history_unreadable"
+        fail_choice = "ask_chris" if dtype == "needs_approval" else "hold"
+        out = _out(action="skipped", reason=reason, choice=fail_choice,
+                   jev_choice=fail_choice, acted_on="fail_closed", error=reason,
+                   gate_reason=reason)
+        _write(choice=fail_choice, acted_on="fail_closed", error=reason, reason=reason)
+        return out
     est = row["est_cost_cents"] or 0.0
     remaining = cap_cents - spent
     if spent >= cap_cents or est > remaining:
@@ -622,21 +707,21 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
     # Raise same_error_count from this green's ledger history (any caller) so a
     # later seat cannot reset the count to 0 and skip a stop_retry hold.
     job_id = extract_job_id(state)
-    standing = gstatus == "standing"
+    _ids, standing = history_lookup_ids(green, registry)
     lookup_action = action_val or ctx.get("action") or state.get("action")
-    lookup_needed = bool(str(gid or green or "").strip()) and (
+    lookup_needed = bool(_ids) and (
         not standing or str(lookup_action or "").strip().lower() == "retry" or bool(job_id)
     )
-    if lookup_needed and not Path(dec_path).exists():
-        history_warning = "history_missing"
     try:
-        looked = prior_same_error_count(
+        if lookup_needed and not _ledger_exists(dec_path):
+            history_warning = "history_missing"
+        looked = max_prior_same_error_count(
             dec_path,
-            gid or green,
+            green,
+            registry,
             action=lookup_action,
             job_id=job_id,
-            standing=standing,
-        )
+        ) if lookup_needed else 0
     except HistoryLedgerError as exc:
         reason = exc.reason or "history_unreadable"
         fail_choice = "ask_chris" if dtype == "needs_approval" else "hold"

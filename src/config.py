@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import os
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,5 +57,13 @@ def resolve_log_path(cfg: dict[str, Any]) -> Path:
     return _resolve(cfg.get("logging", {}).get("path", "logs/runs.jsonl"))
 
 
+# Live ledger, shared by every worktree and clone on this box. Config or
+# JEV_DECISIONS_PATH may override (tests point this at a temp file).
+CANONICAL_DECISIONS_PATH = Path("/workspace/grok-bot-jev/logs/decisions.jsonl")
+
+
 def resolve_decisions_path(cfg: dict[str, Any]) -> Path:
-    return _resolve(cfg.get("logging", {}).get("decisions_path", "logs/decisions.jsonl"))
+    env = (os.environ.get("JEV_DECISIONS_PATH") or "").strip()
+    configured = ((cfg or {}).get("logging") or {}).get("decisions_path")
+    raw = env or (str(configured).strip() if configured else "") or str(CANONICAL_DECISIONS_PATH)
+    return _resolve(raw)

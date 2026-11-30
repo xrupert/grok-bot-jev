@@ -25,10 +25,12 @@ from tests.test_cli_harness import Base, _fake_result
 ITEM6 = "chris-20261128-0814-item6-bih-1208-rebuild"
 T3590 = "t3590u"
 STANDING = "t2070u"
+STANDING_SLUG = "breaking-news-standard-v2"
 
 EXTRA_GREENS = f"""
   - {{id: "{ITEM6}", kind: green, source: "test", added_by: "test", added: "2026-11-28"}}
   - {{id: "{T3590}", kind: green, source: "test", added_by: "test", added: "2026-11-26"}}
+  - {{id: "{STANDING_SLUG}", kind: standing, source: "test", added_by: "test", added: "2026-11-16"}}
 """
 
 
@@ -251,6 +253,63 @@ class TestStopRetryHistory(Base):
         self.assertEqual(body.get("warning") or self.decisions()[-1].get("warning"),
                          "history_missing")
 
+    def test_oneshot_plus_standing_in_green_field_both_orders(self):
+        # L2 / R2 M1: every id in the green field is looked up, max wins.
+        # Any one-shot id keeps one-shot rules, even if a standing id is first or second.
+        self._seed_hold(ITEM6, action="retry")
+        pairs = (
+            f"{ITEM6} {STANDING_SLUG}",
+            f"{STANDING_SLUG} {ITEM6}",
+        )
+        cases = (("rebuild", "new-job"), ("file_edit", "new-job"), ("rebuild", None), ("", "fresh"))
+        for green, (action, job_id) in ((g, c) for g in pairs for c in cases):
+            with self.subTest(green=green, action=action, job_id=job_id):
+                body = self._body(caller="Tuber", green=green, action=action,
+                                  count=0, job_id=job_id, stop_n=0.57)
+                self.assertEqual(body["choice"], "hold", (green, action, job_id, body))
+                self.assertEqual(body["gate_reason"], "green_but_stop_retry")
+                self.assertEqual(body["action"], "stop_retry")
+
+    def test_engineer_test_caller_without_test_origin_does_not_hide_hold(self):
+        # R2 L1: a seat calling itself engineer-test must not hide its own holds
+        # unless the row is router-marked with test_origin.
+        self._seed_hold(ITEM6, caller="engineer-test", action="retry", test=True)
+        body = self._body(caller="Tuber", green=ITEM6, count=0, stop_n=0.57)
+        self.assertEqual(body["choice"], "hold")
+        self.assertEqual(body["gate_reason"], "green_but_stop_retry")
+        self.assertEqual(body["action"], "stop_retry")
+
+    def test_unreadable_parent_fails_closed_and_writes_row(self):
+        # R2 L3: PermissionError from Path.exists() on an unreadable parent must
+        # fail closed with a history_unreadable row, not a bare jev_error crash.
+        locked = Path(self.tmp.name) / "locked"
+        locked.mkdir()
+        ledger = locked / "decisions.jsonl"
+        ledger.write_text("", encoding="utf-8")
+        self.cfg["logging"]["decisions_path"] = str(ledger)
+        os.chmod(locked, 0)
+        self.addCleanup(lambda: os.chmod(locked, stat.S_IRWXU))
+        rc, out, err, m = self._route(caller="Tuber", green=ITEM6, action="retry",
+                                      count=0, stop_n=0.57)
+        self.assertEqual(rc, 0, err or out)
+        body = json.loads(out)
+        self.assertEqual(body["choice"], "hold")
+        self.assertIn("history_unreadable", (body.get("gate_reason"), body.get("reason"),
+                                             body.get("error")))
+        self.assertFalse(body.get("jev_used"))
+        self.assertEqual(m.call_count, 0)
+        fallback = Path(self.tmp.name) / "decisions.jsonl"
+        rows = []
+        for candidate in (ledger, fallback):
+            try:
+                if candidate.exists() and candidate.is_file():
+                    rows.extend(json.loads(l) for l in candidate.read_text().splitlines() if l.strip())
+            except OSError:
+                continue
+        self.assertTrue(rows, "expected a history_unreadable row on the ledger or a writable fallback")
+        self.assertEqual(rows[-1]["reason"], "history_unreadable")
+        self.assertEqual(rows[-1]["choice"], "hold")
+
     def test_named_green_keeps_stop_retry_hold(self):
         # Existing decide() contract: a green approves the action, it does not clear a retry loop.
         self.assertEqual(router.decide("needs_approval", "t1s2", "stop_retry", 0.9, 0.70), "hold")
@@ -298,3 +357,33 @@ class TestPriorSameErrorCountHelper(Base):
         state = {"job_id": "from-state", "context": {"job_id": "from-ctx"}}
         self.assertEqual(router.extract_job_id(state), "from-ctx")
         self.assertEqual(router.extract_job_id({"job_id": "  only-state  "}), "only-state")
+
+
+class TestDecisionsPathPin(unittest.TestCase):
+    def test_default_decisions_path_is_canonical_main_checkout(self):
+        # A worktree must not start an empty ledger; default is the main checkout path.
+        from src import config as jev_config
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("JEV_DECISIONS_PATH", None)
+            p = jev_config.resolve_decisions_path({"logging": {}})
+        self.assertEqual(p, Path("/workspace/grok-bot-jev/logs/decisions.jsonl"))
+        self.assertTrue(p.is_absolute())
+
+    def test_decisions_path_env_and_config_override(self):
+        from src import config as jev_config
+        env_p = Path("/tmp/jev-test-decisions-env.jsonl")
+        cfg_p = Path("/tmp/jev-test-decisions-cfg.jsonl")
+        with mock.patch.dict(os.environ, {"JEV_DECISIONS_PATH": str(env_p)}):
+            self.assertEqual(jev_config.resolve_decisions_path({"logging": {}}), env_p)
+            # env wins over config, same as JEV_GREENS_PATH
+            self.assertEqual(
+                jev_config.resolve_decisions_path({"logging": {"decisions_path": str(cfg_p)}}),
+                env_p,
+            )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("JEV_DECISIONS_PATH", None)
+            self.assertEqual(
+                jev_config.resolve_decisions_path({"logging": {"decisions_path": str(cfg_p)}}),
+                cfg_p,
+            )
+
