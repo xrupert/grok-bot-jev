@@ -5,12 +5,15 @@ same_error_count=0, stop_retry noul 0.57, same item6 green). Mocked API only, te
 decisions file, no live log and no paid calls.
 
 same_error_count is derived from prior green_but_stop_retry / stop_retry holds on the
-same green, across callers. max(provided, looked_up). Test rows and empty greens are
-ignored. Lookup applies only when the current action is retry or a job_id is present.
+same green, across callers. max(provided, looked_up). Empty greens are ignored.
+One-shot greens count holds regardless of action or job_id. Standing greens keep
+the retry-or-job_id scope. Only router-marked test rows are skipped.
 """
 from __future__ import annotations
 
 import json
+import os
+import stat
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +24,7 @@ from tests.test_cli_harness import Base, _fake_result
 
 ITEM6 = "chris-20261128-0814-item6-bih-1208-rebuild"
 T3590 = "t3590u"
+STANDING = "t2070u"
 
 EXTRA_GREENS = f"""
   - {{id: "{ITEM6}", kind: green, source: "test", added_by: "test", added: "2026-11-28"}}
@@ -47,7 +51,8 @@ class TestStopRetryHistory(Base):
             f.write(json.dumps(row) + "\n")
 
     def _seed_hold(self, green: str, *, caller="Creative Ops MGR", action="retry",
-                   test=None, job_id=None, reason="green_but_stop_retry") -> None:
+                   test=None, job_id=None, reason="green_but_stop_retry",
+                   test_origin=None) -> None:
         row = {
             "caller": caller,
             "decision_type": "costly_action_gate",
@@ -61,10 +66,13 @@ class TestStopRetryHistory(Base):
             row["test"] = test
         if job_id:
             row["job_id"] = job_id
+        if test_origin:
+            row["test_origin"] = test_origin
         self._seed(row)
 
     def _route(self, *, caller, green, action="retry", count=0, job_id=None,
-               intent="coding", conf=0.64, stop_n=0.57, goal="rebuild"):
+               intent="coding", conf=0.64, stop_n=0.57, goal="rebuild",
+               extra=None, system_one=None):
         state = {
             "decision_type": "costly_action_gate",
             "caller": caller,
@@ -77,16 +85,25 @@ class TestStopRetryHistory(Base):
         }
         if job_id:
             state["context"]["job_id"] = job_id
-        with mock.patch.object(router, "system_one", return_value=_stop_result(intent, conf, stop_n)):
+        if extra:
+            state.update(extra)
+            if "context" in extra and isinstance(extra["context"], dict):
+                state["context"] = {**state["context"], **extra["context"]}
+        fake = system_one or _stop_result(intent, conf, stop_n)
+        with mock.patch.object(router, "system_one", return_value=fake) as m:
             rc, out, err = self.run_cli(state)
+            return rc, out, err, m
+
+    def _body(self, **kw):
+        rc, out, err, _ = self._route(**kw)
         self.assertEqual(rc, 0, err or out)
         return json.loads(out)
 
     def test_l1876_provided_count_1_holds(self):
         # L1876: Creative Ops sent same_error_count=1, stop_retry noul 0.77, item6 green.
-        body = self._route(caller="Creative Ops MGR", green=ITEM6, count=1,
-                           intent="account", conf=0.73, stop_n=0.77,
-                           goal="Send Tuber the $0 rebuild of the 12/8 Bet in History newsreel")
+        body = self._body(caller="Creative Ops MGR", green=ITEM6, count=1,
+                          intent="account", conf=0.73, stop_n=0.77,
+                          goal="Send Tuber the $0 rebuild of the 12/8 Bet in History newsreel")
         self.assertEqual(body["choice"], "hold")
         self.assertEqual(body["gate_reason"], "green_but_stop_retry")
         self.assertEqual(body["action"], "stop_retry")
@@ -96,32 +113,66 @@ class TestStopRetryHistory(Base):
         # L1876 landed first (hold). L1893 Tuber used count=0 and stop_retry noul 0.57
         # on the same green; history must raise the count so the hold sticks.
         self._seed_hold(ITEM6, caller="Creative Ops MGR", action="retry")
-        body = self._route(caller="Tuber", green=ITEM6, count=0,
-                           intent="coding", conf=0.64, stop_n=0.57,
-                           goal="$0 local logo-only rebuild of 12/8 BiH newsreel")
+        body = self._body(caller="Tuber", green=ITEM6, count=0,
+                          intent="coding", conf=0.64, stop_n=0.57,
+                          goal="$0 local logo-only rebuild of 12/8 BiH newsreel")
         self.assertEqual(body["choice"], "hold")
         self.assertEqual(body["gate_reason"], "green_but_stop_retry")
         self.assertEqual(body["action"], "stop_retry")
         self.assertIn("same_error_count=1", body["reason"])
 
-    def test_different_green_does_not_inherit_hold(self):
-        # L1729 is t3590u; item6 is a new id and must not auto-pin it (or vice versa).
+    def test_second_green_id_does_not_inherit_count(self):
+        # A different green id must not inherit another's count (L1729 is t3590u; item6 is new).
         self._seed_hold(ITEM6, caller="Creative Ops MGR")
-        body = self._route(caller="Tuber", green=T3590, count=0, stop_n=0.57, conf=0.64)
+        body = self._body(caller="Tuber", green=T3590, count=0, action="file_edit",
+                          stop_n=0.57, conf=0.64)
         self.assertEqual(body["choice"], "proceed")
         self.assertEqual(body["gate_reason"], "green_valid")
         self.assertEqual(body["action"], "proceed_full")
 
     def test_provided_count_is_not_reduced(self):
         self._seed_hold(ITEM6)
-        body = self._route(caller="Tuber", green=ITEM6, count=2, stop_n=0.57)
+        body = self._body(caller="Tuber", green=ITEM6, count=2, stop_n=0.57)
         self.assertEqual(body["choice"], "hold")
         self.assertEqual(body["gate_reason"], "green_but_stop_retry")
         self.assertIn("same_error_count=2", body["reason"])
 
-    def test_test_rows_are_ignored(self):
-        self._seed_hold(ITEM6, test=True)
-        body = self._route(caller="Tuber", green=ITEM6, count=0, stop_n=0.57)
+    def test_oneshot_counts_holds_regardless_of_action_wording(self):
+        # H1: "Retry", "rebuild", blank, or file_edit on a one-shot green still see the hold.
+        # History rows with older actions (browser / schedule, L1650 L1687 L1747) also count.
+        for hist_action, incoming in (("browser", "Retry"), ("schedule", "rebuild"),
+                                      ("retry", "file_edit"), ("retry", "")):
+            with self.subTest(hist=hist_action, incoming=incoming):
+                if self.dec_path.exists():
+                    self.dec_path.write_text("", encoding="utf-8")
+                self._seed_hold(ITEM6, action=hist_action)
+                body = self._body(caller="Tuber", green=ITEM6, action=incoming,
+                                  count=0, stop_n=0.57)
+                self.assertEqual(body["choice"], "hold", (hist_action, incoming, body))
+                self.assertEqual(body["gate_reason"], "green_but_stop_retry")
+                self.assertEqual(body["action"], "stop_retry")
+
+    def test_oneshot_fresh_job_id_does_not_reset_count(self):
+        # H2: no live row has a job_id yet; a fresh job_id must not drop L1876-style holds.
+        self._seed_hold(ITEM6, action="retry")
+        body = self._body(caller="Tuber", green=ITEM6, action="retry", count=0,
+                          job_id="new", stop_n=0.57)
+        self.assertEqual(body["choice"], "hold")
+        self.assertEqual(body["gate_reason"], "green_but_stop_retry")
+        self.assertEqual(body["action"], "stop_retry")
+
+    def test_caller_set_test_flag_does_not_hide_hold(self):
+        # M1: a live seat setting test=True must not hide its own hold from later lookups.
+        self._seed_hold(ITEM6, caller="Creative Ops MGR", action="retry", test=True)
+        body = self._body(caller="Tuber", green=ITEM6, count=0, stop_n=0.57)
+        self.assertEqual(body["choice"], "hold")
+        self.assertEqual(body["gate_reason"], "green_but_stop_retry")
+        self.assertEqual(body["action"], "stop_retry")
+
+    def test_router_marked_test_rows_are_ignored(self):
+        self._seed_hold(ITEM6, caller="engineer-test", action="retry", test=True,
+                        test_origin="router")
+        body = self._body(caller="Tuber", green=ITEM6, count=0, stop_n=0.57)
         self.assertEqual(body["choice"], "proceed")
         self.assertEqual(body["gate_reason"], "green_valid")
         self.assertEqual(body["action"], "proceed_full")
@@ -129,31 +180,76 @@ class TestStopRetryHistory(Base):
     def test_empty_green_does_not_scan_log(self):
         self._seed_hold(ITEM6)
         self._seed({"choice": "hold", "reason": "green_but_stop_retry", "green": "", "action": "retry"})
-        body = self._route(caller="Tuber", green="", count=0, stop_n=0.57, conf=0.9)
+        body = self._body(caller="Tuber", green="", count=0, stop_n=0.57, conf=0.9)
         self.assertNotEqual(body["action"], "stop_retry")
         self.assertNotEqual(body["choice"], "hold")
 
-    def test_non_retry_without_job_id_does_not_use_history(self):
-        self._seed_hold(ITEM6, action="retry")
-        body = self._route(caller="Tuber", green=ITEM6, action="file_edit", count=0, stop_n=0.57)
-        self.assertEqual(body["choice"], "proceed")
-        self.assertEqual(body["gate_reason"], "green_valid")
-        self.assertEqual(body["action"], "proceed_full")
-
     def test_job_id_match_applies_even_when_action_is_not_retry(self):
         self._seed_hold(ITEM6, action="retry", job_id="bih-1208")
-        body = self._route(caller="Tuber", green=ITEM6, action="file_edit", count=0,
-                           job_id="bih-1208", stop_n=0.57)
+        body = self._body(caller="Tuber", green=ITEM6, action="file_edit", count=0,
+                          job_id="bih-1208", stop_n=0.57)
         self.assertEqual(body["choice"], "hold")
         self.assertEqual(body["gate_reason"], "green_but_stop_retry")
         self.assertEqual(body["action"], "stop_retry")
 
-    def test_job_id_mismatch_does_not_inherit_hold(self):
-        self._seed_hold(ITEM6, action="retry", job_id="bih-1208")
-        body = self._route(caller="Tuber", green=ITEM6, action="retry", count=0,
-                           job_id="other-job", stop_n=0.57)
+    def test_standing_non_retry_without_job_id_does_not_use_history(self):
+        self._seed_hold(STANDING, action="retry")
+        body = self._body(caller="Tuber", green=STANDING, action="file_edit",
+                          count=0, stop_n=0.57)
         self.assertEqual(body["choice"], "proceed")
-        self.assertEqual(body["gate_reason"], "green_valid")
+        self.assertEqual(body["gate_reason"], "green_standing")
+        self.assertEqual(body["action"], "proceed_full")
+
+    def test_standing_retry_uses_history_case_insensitive(self):
+        self._seed_hold(STANDING, action="retry")
+        body = self._body(caller="Tuber", green=STANDING, action="Retry",
+                          count=0, stop_n=0.57)
+        self.assertEqual(body["choice"], "hold")
+        self.assertEqual(body["gate_reason"], "green_but_stop_retry")
+        self.assertEqual(body["action"], "stop_retry")
+
+    def test_standing_job_id_mismatch_does_not_inherit_hold(self):
+        self._seed_hold(STANDING, action="retry", job_id="bih-1208")
+        body = self._body(caller="Tuber", green=STANDING, action="retry", count=0,
+                          job_id="other-job", stop_n=0.57)
+        self.assertEqual(body["choice"], "proceed")
+        self.assertEqual(body["gate_reason"], "green_standing")
+
+    def test_unreadable_ledger_holds_and_writes_row(self):
+        # M2: lookup required, ledger exists but cannot be read: hold, write a row, no Jev call.
+        self._seed_hold(ITEM6)
+
+        def boom(*_a, **_k):
+            raise router.HistoryLedgerError("history_unreadable")
+
+        with mock.patch.object(router, "prior_same_error_count", side_effect=boom):
+            with mock.patch.object(router, "system_one", return_value=_stop_result()) as m:
+                rc, out, err = self.run_cli({
+                    "decision_type": "costly_action_gate",
+                    "caller": "Tuber",
+                    "context": {"goal": "rebuild", "action": "retry", "green": ITEM6,
+                                "same_error_count": 0},
+                })
+        self.assertEqual(rc, 0, err or out)
+        body = json.loads(out)
+        self.assertEqual(body["choice"], "hold")
+        self.assertIn(body.get("gate_reason") or body.get("reason"),
+                      ("history_unreadable", "history_unreadable"))
+        self.assertFalse(body.get("jev_used"))
+        self.assertEqual(m.call_count, 0)
+        row = self.decisions()[-1]
+        self.assertEqual(row["reason"], "history_unreadable")
+        self.assertEqual(row["choice"], "hold")
+        self.assertEqual(row["acted_on"], "fail_closed")
+        self.assertEqual(row.get("error"), "history_unreadable")
+
+    def test_missing_ledger_warns_history_missing(self):
+        if self.dec_path.exists():
+            self.dec_path.unlink()
+        body = self._body(caller="Tuber", green=ITEM6, count=0, stop_n=0.57, conf=0.9)
+        self.assertNotEqual(body["choice"], "hold")
+        self.assertEqual(body.get("warning") or self.decisions()[-1].get("warning"),
+                         "history_missing")
 
     def test_named_green_keeps_stop_retry_hold(self):
         # Existing decide() contract: a green approves the action, it does not clear a retry loop.
@@ -171,14 +267,34 @@ class TestPriorSameErrorCountHelper(Base):
 
     def test_skips_unparsable_lines_and_missing_file(self):
         missing = Path(self.tmp.name) / "nope.jsonl"
-        self.assertEqual(router.prior_same_error_count(missing, ITEM6, action="retry"), 0)
+        self.assertEqual(router.prior_same_error_count(missing, ITEM6), 0)
         self.dec_path.write_text("2026-11-05T21:21:05Z not-json\n", encoding="utf-8")
         self._seed({"green_id": ITEM6, "action": "retry", "choice": "hold",
                     "reason": "green_but_stop_retry"})
-        self.assertEqual(router.prior_same_error_count(self.dec_path, ITEM6, action="retry"), 1)
+        self.assertEqual(router.prior_same_error_count(self.dec_path, ITEM6), 1)
 
     def test_empty_green_is_zero_without_scanning(self):
         self._seed({"green_id": ITEM6, "action": "retry", "choice": "hold",
                     "reason": "green_but_stop_retry"})
         self.assertEqual(router.prior_same_error_count(self.dec_path, "", action="retry"), 0)
         self.assertEqual(router.prior_same_error_count(self.dec_path, None, action="retry"), 0)
+
+    def test_unreadable_existing_ledger_raises(self):
+        self.dec_path.write_text("{}\n", encoding="utf-8")
+        os.chmod(self.dec_path, 0)
+        self.addCleanup(lambda: os.chmod(self.dec_path, stat.S_IRUSR | stat.S_IWUSR))
+        with self.assertRaises(router.HistoryLedgerError) as cm:
+            router.prior_same_error_count(self.dec_path, ITEM6)
+        self.assertEqual(cm.exception.reason, "history_unreadable")
+
+    def test_non_utf8_bytes_do_not_raise_and_still_count(self):
+        hold = json.dumps({"green_id": ITEM6, "action": "browser", "choice": "hold",
+                           "reason": "green_but_stop_retry"})
+        raw = b"\xff\xfe not-utf8\n" + (hold + "\n").encode("utf-8")
+        self.dec_path.write_bytes(raw)
+        self.assertEqual(router.prior_same_error_count(self.dec_path, ITEM6), 1)
+
+    def test_extract_job_id_prefers_context(self):
+        state = {"job_id": "from-state", "context": {"job_id": "from-ctx"}}
+        self.assertEqual(router.extract_job_id(state), "from-ctx")
+        self.assertEqual(router.extract_job_id({"job_id": "  only-state  "}), "only-state")

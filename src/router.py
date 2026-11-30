@@ -14,7 +14,7 @@ from src import greens as _greens
 from src.logger import log_run
 from src import secrets as _secrets
 from src.secrets import MissingKeyError
-from src.callers import canonical_caller
+from src.callers import canonical_caller, is_test_caller
 from src.cost import stamp_committed
 
 
@@ -235,6 +235,20 @@ class InputError(ValueError):
         self.error = error
 
 
+class HistoryLedgerError(Exception):
+    """Decisions ledger exists but cannot be read for a required history lookup."""
+
+    def __init__(self, reason: str = "history_unreadable", message: str = ""):
+        self.reason = reason or "history_unreadable"
+        super().__init__(message or self.reason)
+
+
+def extract_job_id(state: dict[str, Any]) -> str:
+    """job_id from context, then top-level state. One helper for write and lookup."""
+    ctx = state.get("context") if isinstance(state.get("context"), dict) else {}
+    return str(ctx.get("job_id") or state.get("job_id") or "").strip()
+
+
 ACTION_TO_CHOICE = {
     "proceed_full": "proceed", "allow_subagent": "proceed",
     "reuse_cache": "cheaper_lane", "run_deterministic": "cheaper_lane",
@@ -373,11 +387,14 @@ def base_row(state: dict[str, Any], gate: str = "") -> dict[str, Any]:
         "cost_reason": "no_jev_call", "est_cost_cents": _cost.request_estimate_cents(state),
         "committed_cents": 0, "written_by": "jev-cli",
     }
-    job_id = str(ctx.get("job_id") or state.get("job_id") or "").strip()
+    job_id = extract_job_id(state)
     if job_id:
         row["job_id"] = job_id
     if _is_test(state):
         row["test"] = True
+    if is_test_caller(state.get("caller")):
+        row["test"] = True
+        row["test_origin"] = "router"
     return row
 
 
@@ -417,52 +434,74 @@ def _is_stop_retry_hold(row: dict[str, Any]) -> bool:
     )
 
 
-def prior_same_error_count(dec_path, green_id, *, action=None, job_id=None,
-                           ignore_test=True) -> int:
-    """Count stop_retry holds for this green in decisions.jsonl, any caller.
+def _is_router_test_row(row: dict[str, Any]) -> bool:
+    """True only when the router itself marked the row as a test run."""
+    if str(row.get("test_origin") or "").strip().lower() == "router":
+        return True
+    return is_test_caller(row.get("caller"))
 
-    Lookup runs only when the current action is retry or a job_id is present.
-    Empty greens and test rows are ignored. When job_id is set, the key is
-    (green_id, job_id). When it is not, only retry-action holds with no job_id
-    count, so a standing green cannot leak an earlier job into a new one.
-    """
-    green_key = str(green_id or "").strip().split()[0] if green_id else ""
-    if not green_key:
-        return 0
-    action = str(action or "").strip()
-    job_key = str(job_id or "").strip()
-    if action != "retry" and not job_key:
-        return 0
-    path = Path(dec_path)
-    if not path.is_file():
-        return 0
-    n = 0
+
+def _iter_decision_rows(path: Path):
     try:
-        fh = path.open(encoding="utf-8")
-    except OSError:
-        return 0
+        fh = path.open(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise HistoryLedgerError("history_unreadable", str(exc)) from exc
     with fh:
         for line in fh:
             try:
                 r = json.loads(line)
             except Exception:
                 continue
-            if not isinstance(r, dict):
-                continue
-            if ignore_test and r.get("test"):
-                continue
-            if _history_green_id(r) != green_key:
-                continue
+            if isinstance(r, dict):
+                yield r
+
+
+def prior_same_error_count(dec_path, green_id, *, action=None, job_id=None,
+                           standing=False, ignore_test=True) -> int:
+    """Count stop_retry holds for this green in decisions.jsonl, any caller.
+
+    One-shot greens (standing=False): every hold on this green counts, whatever
+    the action word or job_id. A green is one-shot unless the registry marked
+    it standing (kind: standing); unknown or not_recorded ids are treated as
+    one-shot so a missing standing flag cannot reset the count.
+
+    Standing greens: look up only when the current action (stripped, lowercased)
+    is retry or a job_id is present. With a job_id the key is (green_id, job_id);
+    without one, only retry holds that also have no job_id count.
+
+    Empty greens return 0. Only router-marked test rows are skipped. A missing
+    file returns 0 (route_task may warn history_missing). An existing
+    unreadable path raises HistoryLedgerError.
+    """
+    green_key = str(green_id or "").strip().split()[0] if green_id else ""
+    if not green_key:
+        return 0
+    action = str(action or "").strip().lower()
+    job_key = str(job_id or "").strip()
+    if standing and action != "retry" and not job_key:
+        return 0
+    path = Path(dec_path)
+    if not path.exists():
+        return 0
+    if not path.is_file():
+        raise HistoryLedgerError("history_unreadable", f"not a file: {path}")
+    n = 0
+    for r in _iter_decision_rows(path):
+        if ignore_test and _is_router_test_row(r):
+            continue
+        if _history_green_id(r) != green_key:
+            continue
+        if standing:
             if job_key:
                 if _history_job_id(r) != job_key:
                     continue
             else:
                 if _history_job_id(r):
                     continue
-                if _history_action(r) != "retry":
+                if _history_action(r).lower() != "retry":
                     continue
-            if _is_stop_retry_hold(r):
-                n += 1
+        if _is_stop_retry_hold(r):
+            n += 1
     return n
 
 
@@ -515,6 +554,8 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
         baseline = "proceed"
     t0 = time.monotonic()
 
+    history_warning = ""
+
     def _write(acted: str | None = None, **kw):
         row.update(kw)
         row["latency_ms"] = int((time.monotonic() - t0) * 1000)
@@ -522,6 +563,8 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
         # this row counts toward the cap (0 when there was no Jev cost).
         if missing_action:
             row["warning"] = "missing_action"
+        elif history_warning and not row.get("warning"):
+            row["warning"] = history_warning
         stamp_committed(row)
         log_run(dec_path, dict(row))
 
@@ -531,6 +574,8 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
         base.update(kw)
         if missing_action:
             base["warning"] = "missing_action"
+        elif history_warning and not base.get("warning"):
+            base["warning"] = history_warning
         return base
 
     if gate == "off":
@@ -576,13 +621,30 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
             jstate[k] = ctx[k]
     # Raise same_error_count from this green's ledger history (any caller) so a
     # later seat cannot reset the count to 0 and skip a stop_retry hold.
-    job_id = state.get("job_id") or ctx.get("job_id") or ""
-    looked = prior_same_error_count(
-        dec_path,
-        gid or green,
-        action=action_val or ctx.get("action") or state.get("action"),
-        job_id=job_id,
+    job_id = extract_job_id(state)
+    standing = gstatus == "standing"
+    lookup_action = action_val or ctx.get("action") or state.get("action")
+    lookup_needed = bool(str(gid or green or "").strip()) and (
+        not standing or str(lookup_action or "").strip().lower() == "retry" or bool(job_id)
     )
+    if lookup_needed and not Path(dec_path).exists():
+        history_warning = "history_missing"
+    try:
+        looked = prior_same_error_count(
+            dec_path,
+            gid or green,
+            action=lookup_action,
+            job_id=job_id,
+            standing=standing,
+        )
+    except HistoryLedgerError as exc:
+        reason = exc.reason or "history_unreadable"
+        fail_choice = "ask_chris" if dtype == "needs_approval" else "hold"
+        out = _out(action="skipped", reason=reason, choice=fail_choice,
+                   jev_choice=fail_choice, acted_on="fail_closed", error=reason,
+                   gate_reason=reason)
+        _write(choice=fail_choice, acted_on="fail_closed", error=reason, reason=reason)
+        return out
     try:
         provided = int(jstate.get("same_error_count") or 0)
     except (TypeError, ValueError):

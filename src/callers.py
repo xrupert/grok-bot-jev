@@ -28,6 +28,11 @@ _ALIASES = {
 _PASSTHROUGH = frozenset({"engineer-test"})
 
 
+def is_test_caller(name: Any) -> bool:
+    """True for seats the router itself treats as test (not a caller-supplied flag)."""
+    return isinstance(name, str) and name.strip().lower() in _PASSTHROUGH
+
+
 def _lookup_key(name: str) -> str:
     return " ".join(name.lower().replace("·", " ").split())
 
@@ -40,7 +45,7 @@ def canonical_caller(name: Any) -> Any:
     if not raw:
         return raw
     low = raw.lower()
-    if low in _PASSTHROUGH:
+    if is_test_caller(raw):
         return raw
     key = _lookup_key(raw)
     if key in _ALIASES:
