@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sys
 
-from src.router import CreativeQCError, GoalError, InputError, format_jev_error, route_task, write_error_row
+from src.router import CreativeQCError, GoalError, InputError, LedgerWriteError, format_jev_error, route_task, write_error_row
 from src.secrets import MissingKeyError
 
 # Exit codes (2026-11-12 Engineer): nonzero never means proceed.
@@ -133,6 +133,10 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(EXIT_KEY_MISSING, "key_missing",
                      f"{exc}. Failing closed; do not treat as proceed. "
                      "Fix: export TYPESAFE_API_KEY or restore it to the box keyring.", state)
+    except LedgerWriteError as exc:
+        print("jev-cli: ledger_write_failed; do not treat as proceed", file=sys.stderr)
+        print(json.dumps(exc.out | {"exit_code": EXIT_JEV_ERROR}, default=str))
+        return EXIT_JEV_ERROR
     except Exception as exc:  # API error, timeout
         tagged = format_jev_error(exc)
         err = "jev_timeout" if tagged == "jev_timeout" else ("key_missing" if tagged == "key_missing" else "jev_error")

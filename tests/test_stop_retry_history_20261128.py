@@ -314,6 +314,36 @@ class TestStopRetryHistory(Base):
             self.assertIn(rows[-1]["reason"], ("spend_cap_unreadable", "history_unreadable"))
             self.assertEqual(rows[-1]["choice"], "hold")
 
+    def test_fallback_spend_is_counted_once(self):
+        # L1: fallback cost_cents must not be added to the cap twice.
+        # 10c in the fallback against a 15c cap should still proceed; 20c would trip it.
+        from datetime import datetime, timezone
+        self.cfg.setdefault("cost", {})["cap_cents"] = 15
+        self.cfg["cost"]["window"] = "all"
+        fb = router.fallback_decisions_path(self.dec_path)
+        fb.write_text(json.dumps({"cost_cents": 10, "ts": datetime.now(timezone.utc).isoformat()}) + "\n",
+                      encoding="utf-8")
+        body = self._body(caller="Tuber", green=ITEM6, count=0, stop_n=0.57, conf=0.9)
+        self.assertNotEqual(body.get("error"), "cost_cap", body)
+        self.assertNotIn("cost_cap", str(body.get("reason") or ""))
+        self.assertEqual(body["choice"], "proceed", body)
+
+    def test_ledger_write_failure_after_jev_is_labeled_accurately(self):
+        # L2: Jev already ran; a main-ledger write error is not "Jev call failed".
+        self.dec_path.write_text("", encoding="utf-8")
+        os.chmod(self.dec_path, stat.S_IRUSR)
+        self.addCleanup(lambda: os.chmod(self.dec_path, stat.S_IRUSR | stat.S_IWUSR))
+        rc, out, err, m = self._route(caller="Tuber", green=ITEM6, count=0,
+                                      stop_n=0.0, conf=0.9)
+        self.assertNotEqual(rc, 0, out)
+        body = json.loads(out)
+        self.assertEqual(body.get("choice"), "hold")
+        self.assertTrue(body.get("jev_used"), body)
+        self.assertIn("ledger_write_failed", (body.get("reason"), body.get("gate_reason"),
+                                              body.get("error")))
+        self.assertNotIn("Jev call failed", err)
+        self.assertGreaterEqual(m.call_count, 1)
+
     def test_readonly_ledger_seat_b_must_not_proceed(self):
         # H1: main ledger file is read-only. Seat A holds (row would go to a
         # fallback today). Seat B with count=0 must not proceed.

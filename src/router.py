@@ -243,6 +243,14 @@ class HistoryLedgerError(Exception):
         super().__init__(message or self.reason)
 
 
+class LedgerWriteError(Exception):
+    """Jev already ran; the main ledger write failed. .out is the CLI payload."""
+
+    def __init__(self, out: dict[str, Any]):
+        super().__init__("ledger_write_failed")
+        self.out = out
+
+
 def extract_job_id(state: dict[str, Any]) -> str:
     """job_id from context, then top-level state. One helper for write and lookup."""
     ctx = state.get("context") if isinstance(state.get("context"), dict) else {}
@@ -698,9 +706,6 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
                 spent += _cost.spent_cents(fb, window)
         except (OSError, HistoryLedgerError):
             pass
-        fb = fallback_decisions_path(dec_path)
-        if _ledger_exists(fb):
-            spent += _cost.spent_cents(fb, window)
     except (OSError, HistoryLedgerError) as exc:
         reason = "spend_cap_unreadable"
         fail_choice = "ask_chris" if dtype == "needs_approval" else "hold"
@@ -795,8 +800,19 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
                 "acted_on": acted_on, "gate_reason": reason, "green_status": gstatus})
     if missing_action:
         out["warning"] = "missing_action"
-    _write(choice, choice=jev_choice, confidence=conf, acted_on=acted_on, reason=reason,
-           model=meta.get("model"), usage=usage, cost_cents=cents, cost_reason=creason or "")
+    try:
+        _write(choice, choice=jev_choice, confidence=conf, acted_on=acted_on, reason=reason,
+               model=meta.get("model"), usage=usage, cost_cents=cents, cost_reason=creason or "")
+    except OSError:
+        out.update({
+            "jev_used": True,
+            "reason": "ledger_write_failed",
+            "gate_reason": "ledger_write_failed",
+            "choice": fail_choice,
+            "error": "ledger_write_failed",
+            "acted_on": "fail_closed",
+        })
+        raise LedgerWriteError(out)
     return out
 
 
