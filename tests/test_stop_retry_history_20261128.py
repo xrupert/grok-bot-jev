@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import unittest
 from pathlib import Path
@@ -250,8 +251,9 @@ class TestStopRetryHistory(Base):
             self.dec_path.unlink()
         body = self._body(caller="Tuber", green=ITEM6, count=0, stop_n=0.57, conf=0.9)
         self.assertNotEqual(body["choice"], "hold")
-        self.assertEqual(body.get("warning") or self.decisions()[-1].get("warning"),
-                         "history_missing")
+        warning = body.get("warning") or self.decisions()[-1].get("warning")
+        self.assertTrue(str(warning).startswith("history_missing"), warning)
+        self.assertIn(str(self.dec_path), str(warning))
 
     def test_oneshot_plus_standing_in_green_field_both_orders(self):
         # L2 / R2 M1: every id in the green field is looked up, max wins.
@@ -294,21 +296,42 @@ class TestStopRetryHistory(Base):
         self.assertEqual(rc, 0, err or out)
         body = json.loads(out)
         self.assertEqual(body["choice"], "hold")
-        self.assertIn("history_unreadable", (body.get("gate_reason"), body.get("reason"),
-                                             body.get("error")))
+        self.assertIn("spend_cap_unreadable", (body.get("gate_reason"), body.get("reason"),
+                                               body.get("error")))
         self.assertFalse(body.get("jev_used"))
         self.assertEqual(m.call_count, 0)
-        fallback = Path(self.tmp.name) / "decisions.jsonl"
+        # Sibling fallback is also inside the unreadable parent, so a row is
+        # best-effort. The call must still fail closed and not crash.
+        fallback = Path(str(ledger).replace("decisions.jsonl", "decisions.fallback.jsonl"))
         rows = []
-        for candidate in (ledger, fallback):
+        for candidate in (ledger, fallback, Path(self.tmp.name) / "decisions.jsonl"):
             try:
                 if candidate.exists() and candidate.is_file():
                     rows.extend(json.loads(l) for l in candidate.read_text().splitlines() if l.strip())
             except OSError:
                 continue
-        self.assertTrue(rows, "expected a history_unreadable row on the ledger or a writable fallback")
-        self.assertEqual(rows[-1]["reason"], "history_unreadable")
-        self.assertEqual(rows[-1]["choice"], "hold")
+        if rows:
+            self.assertIn(rows[-1]["reason"], ("spend_cap_unreadable", "history_unreadable"))
+            self.assertEqual(rows[-1]["choice"], "hold")
+
+    def test_readonly_ledger_seat_b_must_not_proceed(self):
+        # H1: main ledger file is read-only. Seat A holds (row would go to a
+        # fallback today). Seat B with count=0 must not proceed.
+        self.dec_path.write_text("", encoding="utf-8")
+        os.chmod(self.dec_path, stat.S_IRUSR)
+        self.addCleanup(lambda: os.chmod(self.dec_path, stat.S_IRUSR | stat.S_IWUSR))
+        rc_a, out_a, err_a, _ = self._route(
+            caller="Creative Ops MGR", green=ITEM6, count=1,
+            intent="account", conf=0.73, stop_n=0.77)
+        if out_a.strip():
+            body_a = json.loads(out_a)
+            self.assertNotEqual(body_a.get("choice"), "proceed", (rc_a, out_a, err_a))
+        rc_b, out_b, err_b, _ = self._route(
+            caller="Tuber", green=ITEM6, count=0, stop_n=0.57)
+        proceeded = False
+        if rc_b == 0 and out_b.strip():
+            proceeded = json.loads(out_b).get("choice") == "proceed"
+        self.assertFalse(proceeded, (rc_b, out_b, err_b))
 
     def test_named_green_keeps_stop_retry_hold(self):
         # Existing decide() contract: a green approves the action, it does not clear a retry loop.
@@ -369,21 +392,24 @@ class TestDecisionsPathPin(unittest.TestCase):
         self.assertEqual(p, Path("/workspace/grok-bot-jev/logs/decisions.jsonl"))
         self.assertTrue(p.is_absolute())
 
-    def test_decisions_path_env_and_config_override(self):
+    def test_jev_decisions_path_env_does_not_override(self):
         from src import config as jev_config
         env_p = Path("/tmp/jev-test-decisions-env.jsonl")
         cfg_p = Path("/tmp/jev-test-decisions-cfg.jsonl")
+        canonical = Path("/workspace/grok-bot-jev/logs/decisions.jsonl")
         with mock.patch.dict(os.environ, {"JEV_DECISIONS_PATH": str(env_p)}):
-            self.assertEqual(jev_config.resolve_decisions_path({"logging": {}}), env_p)
-            # env wins over config, same as JEV_GREENS_PATH
-            self.assertEqual(
-                jev_config.resolve_decisions_path({"logging": {"decisions_path": str(cfg_p)}}),
-                env_p,
-            )
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("JEV_DECISIONS_PATH", None)
+            self.assertEqual(jev_config.resolve_decisions_path({"logging": {}}), canonical)
             self.assertEqual(
                 jev_config.resolve_decisions_path({"logging": {"decisions_path": str(cfg_p)}}),
                 cfg_p,
             )
+
+    def test_canonical_path_does_not_create_missing_checkout(self):
+        from src import config as jev_config
+        ghost = Path("/tmp/jev-no-such-checkout-eng61/logs/decisions.jsonl")
+        self.addCleanup(lambda: shutil.rmtree(ghost.parents[1], ignore_errors=True))
+        with mock.patch.object(jev_config, "CANONICAL_DECISIONS_PATH", ghost):
+            p = jev_config.resolve_decisions_path({"logging": {}})
+        self.assertEqual(p, ghost)
+        self.assertFalse(ghost.parent.exists(), "must not silently mkdir a missing checkout")
 

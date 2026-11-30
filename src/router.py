@@ -4,7 +4,6 @@ from typing import Any
 
 import hashlib
 import json
-import tempfile
 import time
 from pathlib import Path
 
@@ -460,29 +459,44 @@ def _ledger_exists(path) -> bool:
         raise HistoryLedgerError("history_unreadable", str(exc)) from exc
 
 
-def _log_run_resilient(path, data: dict[str, Any]) -> None:
-    """Write a decisions row; if the ledger parent is unreadable, try a fallback."""
+def fallback_decisions_path(dec_path) -> Path:
+    """Sibling logs/decisions.fallback.jsonl (already ignored by logs/*.jsonl)."""
+    path = Path(dec_path)
+    return path.with_name(f"{path.stem}.fallback.jsonl")
+
+
+def _ledger_file_list(dec_path) -> list[Path]:
+    """Main ledger plus the fail-closed fallback, when the fallback file exists."""
+    main = Path(dec_path)
+    files = [main]
+    fb = fallback_decisions_path(main)
+    try:
+        if fb.is_file() and fb.resolve() != main.resolve():
+            files.append(fb)
+    except OSError:
+        pass
+    return files
+
+
+def _log_run_ledger(path, data: dict[str, Any], *, fail_closed: bool = False) -> None:
+    """Write to the main ledger. Fallback is only for already fail-closed rows.
+
+    A write error on any other row is re-raised so the CLI exits non-zero and
+    does not return proceed. Fallback rows live next to the main file, not in
+    the repo root, and later lookups and spent_cents also read that file.
+    """
     path = Path(path)
     try:
         log_run(path, data)
         return
     except OSError:
-        fallbacks = [
-            path.parent.parent / path.name,
-            Path(tempfile.gettempdir()) / "jev-history-unreadable.jsonl",
-        ]
-        for fb in fallbacks:
-            try:
-                if fb.resolve() == path.resolve():
-                    continue
-            except OSError:
-                continue
-            try:
-                log_run(fb, data)
-                return
-            except OSError:
-                continue
-        # Fail closed already; do not crash the CLI if no path is writable.
+        if not fail_closed:
+            raise
+        try:
+            log_run(fallback_decisions_path(path), data)
+        except OSError:
+            # Already fail closed and neither path is writable; do not crash.
+            return
 
 
 def history_lookup_ids(green: Any, registry: Any) -> tuple[list[str], bool]:
@@ -551,33 +565,41 @@ def prior_same_error_count(dec_path, green_id, *, action=None, job_id=None,
         return 0
     path = Path(dec_path)
     try:
-        exists = _ledger_exists(path)
-        is_file = path.is_file() if exists else False
+        files = _ledger_file_list(path)
+        readable = []
+        for f in files:
+            exists = _ledger_exists(f)
+            if not exists:
+                continue
+            if not f.is_file():
+                if f == path:
+                    raise HistoryLedgerError("history_unreadable", f"not a file: {path}")
+                continue
+            readable.append(f)
     except HistoryLedgerError:
         raise
     except OSError as exc:
         raise HistoryLedgerError("history_unreadable", str(exc)) from exc
-    if not exists:
+    if not readable:
         return 0
-    if not is_file:
-        raise HistoryLedgerError("history_unreadable", f"not a file: {path}")
     n = 0
-    for r in _iter_decision_rows(path):
-        if ignore_test and _is_router_test_row(r):
-            continue
-        if _history_green_id(r) != green_key:
-            continue
-        if standing:
-            if job_key:
-                if _history_job_id(r) != job_key:
-                    continue
-            else:
-                if _history_job_id(r):
-                    continue
-                if _history_action(r).lower() != "retry":
-                    continue
-        if _is_stop_retry_hold(r):
-            n += 1
+    for f in readable:
+        for r in _iter_decision_rows(f):
+            if ignore_test and _is_router_test_row(r):
+                continue
+            if _history_green_id(r) != green_key:
+                continue
+            if standing:
+                if job_key:
+                    if _history_job_id(r) != job_key:
+                        continue
+                else:
+                    if _history_job_id(r):
+                        continue
+                    if _history_action(r).lower() != "retry":
+                        continue
+            if _is_stop_retry_hold(r):
+                n += 1
     return n
 
 
@@ -642,7 +664,11 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
         elif history_warning and not row.get("warning"):
             row["warning"] = history_warning
         stamp_committed(row)
-        _log_run_resilient(dec_path, dict(row))
+        fail_closed = (
+            row.get("acted_on") == "fail_closed"
+            or row.get("reason") in ("history_unreadable", "spend_cap_unreadable")
+        )
+        _log_run_ledger(dec_path, dict(row), fail_closed=fail_closed)
 
     def _out(**kw):
         base = {"mode": cfg.get("mode"), "gate": gate, "jev_used": False, "details": {},
@@ -666,8 +692,17 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
     # decision type, beats a green. The estimate still pre-checks against what is left.
     try:
         spent = _cost.spent_cents(dec_path, window)
-    except OSError as exc:
-        reason = "history_unreadable"
+        fb = fallback_decisions_path(dec_path)
+        try:
+            if _ledger_exists(fb):
+                spent += _cost.spent_cents(fb, window)
+        except (OSError, HistoryLedgerError):
+            pass
+        fb = fallback_decisions_path(dec_path)
+        if _ledger_exists(fb):
+            spent += _cost.spent_cents(fb, window)
+    except (OSError, HistoryLedgerError) as exc:
+        reason = "spend_cap_unreadable"
         fail_choice = "ask_chris" if dtype == "needs_approval" else "hold"
         out = _out(action="skipped", reason=reason, choice=fail_choice,
                    jev_choice=fail_choice, acted_on="fail_closed", error=reason,
@@ -714,7 +749,7 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
     )
     try:
         if lookup_needed and not _ledger_exists(dec_path):
-            history_warning = "history_missing"
+            history_warning = f"history_missing:{dec_path}"
         looked = max_prior_same_error_count(
             dec_path,
             green,

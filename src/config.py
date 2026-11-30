@@ -3,7 +3,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import os
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,11 +44,12 @@ def load_config() -> dict[str, Any]:
     return data
 
 
-def _resolve(rel: str) -> Path:
+def _resolve(rel: str, *, mkdir: bool = True) -> Path:
     path = Path(rel)
     if not path.is_absolute():
         path = ROOT / path
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if mkdir:
+        path.parent.mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -57,13 +57,17 @@ def resolve_log_path(cfg: dict[str, Any]) -> Path:
     return _resolve(cfg.get("logging", {}).get("path", "logs/runs.jsonl"))
 
 
-# Live ledger, shared by every worktree and clone on this box. Config or
-# JEV_DECISIONS_PATH may override (tests point this at a temp file).
+# Live ledger, shared by every worktree on this box. Tests override via
+# logging.decisions_path in config (no env override).
 CANONICAL_DECISIONS_PATH = Path("/workspace/grok-bot-jev/logs/decisions.jsonl")
 
 
 def resolve_decisions_path(cfg: dict[str, Any]) -> Path:
-    env = (os.environ.get("JEV_DECISIONS_PATH") or "").strip()
     configured = ((cfg or {}).get("logging") or {}).get("decisions_path")
-    raw = env or (str(configured).strip() if configured else "") or str(CANONICAL_DECISIONS_PATH)
-    return _resolve(raw)
+    raw = (str(configured).strip() if configured else "") or str(CANONICAL_DECISIONS_PATH)
+    path = Path(raw)
+    if not path.is_absolute():
+        path = ROOT / path
+    # Do not silently create the canonical checkout's logs dir if it is missing.
+    mkdir = path.resolve() != CANONICAL_DECISIONS_PATH.resolve()
+    return _resolve(path, mkdir=mkdir)
