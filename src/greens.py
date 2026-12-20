@@ -82,8 +82,8 @@ class Registry:
             gid = str(e.get("id") or "").strip().lower()
             if not ID_FULL.match(gid):
                 continue  # free text / placeholders never register
-            kind = str(e.get("kind") or "green").lower()
-            if kind == "revoke":
+            kind = str(e.get("kind") or "green").strip().lower()   # r3 (Vet R2-L1)
+            if kind in ("revoke", "revoked"):   # r2 (Vet M4): both spellings revoke
                 self.greens.pop(gid, None); self.standing.pop(gid, None)
             elif kind == "standing":
                 self.standing[gid] = e
@@ -107,10 +107,29 @@ class Registry:
         return "not_recorded", None
 
 
+def _read_registry_text(path: Path) -> str:
+    """r3 (Vet R2-M1 audit): read the greens registry without blocking on a FIFO or other non-regular
+    file. A missing file raises (registry_unreadable, fail closed), as before."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        import stat as _stat
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("greens registry is not a regular file")
+        chunks = []
+        while True:
+            c = os.read(fd, 1 << 20)
+            if not c:
+                break
+            chunks.append(c)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8")
+
+
 def load(path: Path | None = None, cfg: dict[str, Any] | None = None) -> Registry:
     path = path or registry_path(cfg)
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = yaml.safe_load(_read_registry_text(path)) or {}
         entries = data.get("entries") or []
         if not isinstance(entries, list):
             raise ValueError("entries must be a list")
@@ -132,6 +151,13 @@ def append(gid: str, kind: str, source: str, added_by: str, path: Path | None = 
         raise ValueError("kind must be green, standing or revoke")
     if not (source or "").strip() or not (added_by or "").strip():
         raise ValueError("--source and --by are required")
+    # Hole 8 (Fleet Rules v2): only Primo may append green, standing, or revoke rows.
+    # Other bots may only cite a recorded id. Existing non-Primo rows are left as-is.
+    if (added_by or "").strip() != "Primo":
+        raise ValueError(
+            "only Primo may add or revoke greens (added_by must be Primo); "
+            "other bots may only cite a recorded id"
+        )
     path = path or registry_path()
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     if text and "entries:" not in text:

@@ -41,7 +41,9 @@ class Base(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.cfg = {"enabled": True, "mode": "active", "model": "m", "thresholds": {}, "limits": {},
                     "logging": {"path": str(Path(self.tmp.name) / "runs.jsonl"),
-                                "decisions_path": str(Path(self.tmp.name) / "decisions.jsonl")},
+                                "decisions_path": str(Path(self.tmp.name) / "decisions.jsonl"),
+                                # 2026-12-04 hole 14 rework: tests never write the real jev_down notice queue.
+                                "jev_down_notice_path": str(Path(self.tmp.name) / "jev-down-notices.jsonl")},
                     "gate": "log_only"}
         # R2: an empty decisions file models a deployed log (readable first-run).
         # Tests that cover a missing file unlink it first.
@@ -62,6 +64,10 @@ class Base(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             rc = cli.main([json.dumps(state)])
         return rc, out.getvalue(), err.getvalue()
+
+    def notices(self):
+        p = Path(self.tmp.name) / "jev-down-notices.jsonl"
+        return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
 
     def decisions(self):
         p = Path(self.tmp.name) / "decisions.jsonl"

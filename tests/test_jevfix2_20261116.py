@@ -115,6 +115,19 @@ class T3RealGreenCheck(Enforce):
                 row = self.decisions()[-1]
                 self.assertEqual((row["reason"], row["green_status"]), ("green_not_recorded", "not_recorded"), g)
 
+    def test_free_class_unrecorded_green_does_not_block(self):
+        # Hole 4: only the Free class may proceed when a cited green is unrecorded.
+        # send/publish/schedule/spend/delete can never be Free, so na() (action=publish) stays locked.
+        for g in ("t9999s9999", "Chris said ok earlier"):
+            _, out, _ = self.call(cg(green=g, action_class="Free"), _fake_result("coding", 0.99))
+            self.assertEqual(json.loads(out)["choice"], "proceed", g)
+            row = self.decisions()[-1]
+            self.assertEqual(row["green_status"], "not_recorded", g)
+            self.assertNotEqual(row["reason"], "green_not_recorded", g)
+            _, out, _ = self.call(na(green=g, action_class="Free"), _fake_result("coding", 0.99))
+            self.assertEqual(json.loads(out)["choice"], "ask_chris", g)
+            self.assertEqual(self.decisions()[-1]["reason"], "green_not_recorded", g)
+
     def test_placeholders_are_no_green(self):
         for g in ("n/a (read-only)", "none needed (no send/publish/spend)", "N/A", "pending"):
             _, out, _ = self.call(cg(green=g), _fake_result("coding", 0.99))
@@ -253,7 +266,9 @@ class T5CostTracking(Enforce):
 
 class T6Timeout(Enforce):
     def test_timeout_fails_closed_and_logs(self):
-        for st, want in ((na(green=""), "ask_chris"), (na(green="t1s2"), "ask_chris"), (cg(), "hold")):
+        # 2026-12-04 (Chris t4046s16817 item 7): na(green="t1s2") publish now proceeds as jev_down
+        # (tests/test_hole14_jev_down_20261203.py). No green still fails closed.
+        for st, want in ((na(green=""), "ask_chris"), (cg(), "hold")):
             with mock.patch.object(router, "system_one", side_effect=jev_client.JevTimeout("3s")):
                 rc, out, _ = self.run_cli(st)
             self.assertEqual(rc, cli.EXIT_JEV_ERROR)

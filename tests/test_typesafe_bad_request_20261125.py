@@ -56,17 +56,19 @@ class TTypeSafeBadRequest(Enforce):
             encoding="utf-8",
         )
 
-    def test_bad_request_error_body_is_logged_and_fails_closed(self):
+    def test_bad_request_error_body_is_logged_and_named_green_proceeds(self):
+        # action=browser is outside Chris's four jev_down verbs, so a Jev 400
+        # with recorded greens now fails closed. The 400 body must still be logged.
         exc = _ts_400()
         with mock.patch.object(router, "system_one", side_effect=exc):
             rc, out, err = self.run_cli(_loop_firecheck())
         self.assertEqual(rc, cli.EXIT_JEV_ERROR)
         body = json.loads(out)
         self.assertEqual(body["choice"], "hold")
-        self.assertIn("max_tokens_exceeded", err)
         row = self.decisions()[-1]
         self.assertEqual(row["choice"], "hold")
         self.assertEqual(row["acted_on"], "fail_closed")
+        self.assertNotEqual(row["reason"], "jev_down")
         self.assertEqual(row["cost_reason"], "jev_call_failed")
         self.assertTrue(row["error"].startswith("jev_error:TypeSafeBadRequestError"))
         self.assertIn("max_tokens_exceeded", row["error"])

@@ -258,17 +258,18 @@ def prior_stop_holds(decisions_path: Path, key: tuple[str, str] | str, now: date
     if not green:
         return []
     path = Path(decisions_path)
-    if not path.exists():
-        raise HistoryMissing(f"decisions.jsonl is missing: {path}")
-    if not path.is_file():
-        raise HistoryUnreadable(f"decisions path is not a file: {path}")
+    from src import cost as _cost_safe
     try:
-        fh = path.open(encoding="utf-8")
+        text = _cost_safe.read_decisions_text(path)   # r3 (Vet R2-M1): safe, non-blocking
+    except _cost_safe.DecisionsLogInvalid as exc:
+        raise HistoryUnreadable(str(exc)) from exc
     except OSError as exc:
         raise HistoryUnreadable(f"decisions.jsonl unreadable: {type(exc).__name__}") from exc
+    if text is None:
+        raise HistoryMissing(f"decisions.jsonl is missing: {path}")
     out: list[dict[str, Any]] = []
     try:
-        for line in fh:
+        for line in text.splitlines():
             try:
                 r = json.loads(line)
             except ValueError:
@@ -283,5 +284,5 @@ def prior_stop_holds(decisions_path: Path, key: tuple[str, str] | str, now: date
             if fold_green(r) == green:
                 out.append(r)
     finally:
-        fh.close()
+        pass
     return out

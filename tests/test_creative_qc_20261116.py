@@ -36,6 +36,10 @@ class QC(Base):
         super().setUp()
         self.cfg["gate"] = "enforce"
         self.cfg["model"] = "jev-1.13.0"
+        # Fail-closed fixture (Chris t3560s14712, 11/25): creative_qc now needs a valid full-watch
+        # receipt. Policy tests below assume a valid one; TReceipt tests the refusal paths.
+        p = mock.patch.object(router, "_qc_receipt_ok", return_value=(True, []))
+        p.start(); self.addCleanup(p.stop)
 
     def call(self, state, result=None, **patch):
         kw = patch or {"return_value": result or qc_result()}
@@ -169,6 +173,44 @@ class TLedger(QC):
     def test_existing_types_unchanged(self):
         self.assertIn("costly_action_gate", router.DECISION_TYPES)
         self.assertIn("needs_approval", router.DECISION_TYPES)
+
+
+class TReceipt(Base):
+    """Fail-closed (Chris t3560s14712): no receipt or a bad receipt is a fail with no model call."""
+    def setUp(self):
+        super().setUp()
+        self.cfg["gate"] = "enforce"
+        self.cfg["model"] = "jev-1.13.0"
+
+    def _run(self, state):
+        with mock.patch.object(router, "system_one", return_value=qc_result()) as m:
+            rc, out, err = self.run_cli(state)
+        return m, (json.loads(out) if out.strip() else {})
+
+    def test_no_receipt_context_fails_no_call(self):
+        m, out = self._run(qc())
+        self.assertNotEqual(out.get("decision"), "pass")
+        self.assertIn("no_full_watch_receipt", json.dumps(out))
+        m.assert_not_called()
+
+    def test_missing_receipt_file_fails_no_call(self):
+        import tempfile
+        d = Path(tempfile.mkdtemp())
+        m, out = self._run(qc(video=str(d / "nope.mp4"), gate_out=str(d), review_receipt=str(d / "nope.json")))
+        self.assertNotEqual(out.get("decision"), "pass")
+        self.assertIn("no_full_watch_receipt", json.dumps(out))
+        m.assert_not_called()
+
+    def test_validator_gets_scope_and_joins(self):
+        import sys
+        sys.path.insert(0, "/workspace/dirt-canon-x/daily-stat-drop/tools")
+        with mock.patch("review_receipt.validate", return_value=(False, ["join fail"])) as v:
+            ok, errs = router._qc_receipt_ok({"video": "/v.mp4", "gate_out": "/g", "review_receipt": "/r.json",
+                                              "receipt_scope": "chris_original", "intro_end": "2.7", "outro_start": 38.2})
+        self.assertFalse(ok)
+        self.assertEqual(v.call_args.kwargs["scope"], "chris_original")
+        self.assertEqual(v.call_args.kwargs["intro_end"], 2.7)
+        self.assertEqual(v.call_args.kwargs["outro_start"], 38.2)
 
 
 if __name__ == "__main__":

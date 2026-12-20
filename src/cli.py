@@ -22,6 +22,9 @@ Appends one line to config/greens.yaml (append-only). Free text and placeholders
 
 
 REQUIRED_FIELDS = "required fields: caller, action, goal"
+# Hole 4 (staged): optional action_class on the JSON (top-level or context): Free, Auto-post,
+# Per-item, Hard rail. Missing defaults to Per-item. Read first in router.decide_ex.
+# Optional gate_pass (top-level or context) clears Auto-post with a standing green.
 INPUT_ERRORS = ("bad_input", "goal_required", "caller_required", "action_required")
 
 
@@ -57,7 +60,7 @@ def _opt(args: list[str], name: str) -> str:
 
 
 def greens_main(args: list[str]) -> int:
-    """2026-11-16 Engineer: append-only way for Primo to record a Chris green."""
+    """Append-only way for Primo to record a Chris green. Hole 8: --by must be Primo."""
     from src import greens
     if not args or args[0] not in ("add", "revoke", "check") or len(args) < 2:
         print(GREENS_USAGE, file=sys.stderr)

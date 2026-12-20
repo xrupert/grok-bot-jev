@@ -238,7 +238,8 @@ class VetP2Fixes(_ReplayHarness):
             history.prior_stop_holds(d, ("retry", GREEN), self.now)
         f = Path(self.tmp.name) / "blocked.jsonl"
         f.write_text("{}" + "\n")
-        with mock.patch("src.history.Path.open", side_effect=PermissionError("denied")):
+        # r3 (Vet R2-M1): history now reads through os.open (safe, non-blocking)
+        with mock.patch("os.open", side_effect=PermissionError("denied")):
             with self.assertRaises(history.HistoryUnreadable):
                 history.prior_stop_holds(f, ("retry", GREEN), self.now)
 

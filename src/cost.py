@@ -64,9 +64,10 @@ def window_start(window: str, now: datetime | None = None) -> datetime | None:
 def spent_cents(dec_path: Path, window: str = DEFAULT_WINDOW, now: datetime | None = None) -> float:
     start = window_start(window, now)
     total = 0.0
-    if not dec_path.exists():
+    text = read_decisions_text(dec_path)   # r3 (Vet R2-M1): safe, non-blocking
+    if text is None:
         return 0.0
-    for line in dec_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in text.splitlines():
         try:
             r = json.loads(line)
         except ValueError:
@@ -125,3 +126,47 @@ def stamp_committed(row: dict[str, Any]) -> dict[str, Any]:
 def cap_settings(cfg: dict[str, Any]) -> tuple[float, str]:
     c = cfg.get("cost") or {}
     return float(c.get("cap_cents", DEFAULT_CAP_CENTS)), str(c.get("window", DEFAULT_WINDOW))
+
+DECISIONS_MAX_BYTES = 256 * 1024 * 1024
+
+
+class DecisionsLogInvalid(OSError):
+    """r3 (Vet R2-M1): decisions.jsonl is a symlink, FIFO, dir, other non-regular file, or over the size cap."""
+
+
+def read_decisions_text(dec_path) -> str | None:
+    """Safe read of decisions.jsonl: no symlink follow, no FIFO block, regular file only, size cap.
+    -> text, or None when the path is missing (ENOENT, not a dangling symlink).
+    Raises DecisionsLogInvalid otherwise. Never blocks."""
+    import os
+    import stat as _stat
+    p = os.fspath(dec_path)
+    try:
+        lst = os.lstat(p)
+    except FileNotFoundError:
+        return None
+    if _stat.S_ISLNK(lst.st_mode):
+        raise DecisionsLogInvalid("decisions.jsonl is a symlink")
+    if not _stat.S_ISREG(lst.st_mode):
+        raise DecisionsLogInvalid("decisions.jsonl is not a regular file")
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise DecisionsLogInvalid(f"decisions.jsonl unreadable: {type(exc).__name__}") from exc
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise DecisionsLogInvalid("decisions.jsonl is not a regular file")
+        if st.st_size > DECISIONS_MAX_BYTES:
+            raise DecisionsLogInvalid("decisions.jsonl over size cap")
+        chunks = []
+        while True:
+            c = os.read(fd, 1 << 20)
+            if not c:
+                break
+            chunks.append(c)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", errors="replace")

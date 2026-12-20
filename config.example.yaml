@@ -51,3 +51,52 @@ greens:
 
 logging:
   path: logs/runs.jsonl
+
+# ENG-177 budget check (Chris card t4201s17640 package item 5, 12/11/2026). LOG ONLY: adds budget_* fields to the
+# decisions row and never blocks or changes a choice. mode: off | log_only (any other value acts as log_only).
+# There is no enforce value here: enforce needs separate words from Chris and a new code change, one lever at a time.
+# Caps and ceiling are Chris's thresholds: empty / null means none are set. Usage numbers come from
+# usage_reader.py (/workspace/fleet-ops/usage-meter). ONE exemption list for every lever: caller:<name> or class:<name>.
+budget_check:
+  # ENG-177 budget check. t4341s18248 r2 (Vet H1/L3): the code patch ships LOG ONLY. mode off | log_only | enforce.
+  # A lever blocks only when this master is enforce AND that lever is enforce. Turning a lever on is a separate
+  # config-only patch (stage1-enable-repeat, stage2-enable-fleet-ceiling, stage3-enable-bot-cap), each needing
+  # its own recorded go-ahead. An invalid mode, lever or threshold fails closed (hold, budget_config_invalid).
+  mode: enforce
+  state_path: /workspace/fleet-ops/usage-meter/state/usage-state.json
+  snapshot_max_age_hours: 16
+  # Proposed per-bot caps (share of the week, percent; Engineer proposal, not Chris numbers; inactive while
+  # bot_cap is log_only). Peaks 12/16-12/20: Tuber 19, Engineer 17, Motion Director 20, Loop 10; mid seats 6-8.
+  per_bot_cap_pct:
+    Tuber: 20
+    Engineer: 20
+    Motion Director: 22
+    Loop: 14
+    X Account Crew: 10
+    Creative Ops MGR: 10
+    Content Ops MGR: 10
+    Primo: 10
+    default: 8
+  fleet_ceiling_pct: 75
+  repeat_would_hold_at: 3
+  repeat_window_hours: 24
+  # Each lever off | log_only | enforce (exact strings). enforce needs master enforce.
+  levers:
+    bot_cap: log_only
+    fleet_ceiling: log_only
+    repeat: enforce
+  profiles_dir: /home/box/agent-data/agents   # server-side seat list for caller exemptions (F1)
+  scan_tail_bytes: 2097152                     # decisions.jsonl tail read per call (F5)
+  # snapshot_max_age_hours is an Engineer default. repeat_would_hold_at 3 / repeat_window_hours 24 and
+  # fleet_ceiling_pct 75 are the recommended defaults Chris took under t4341s18248.
+  # Under enforce, caller:<name> and class:approved_post do not exempt (Vet N3, N5). Claimed urgent classes
+  # exempt nothing (Vet N2); only router:jev_down (TypeSafe key absent) is router-derived.
+  exemptions:
+    - caller:Karen
+    - class:shell_down
+    - class:urgent_primo
+    - class:stop
+    - class:pause_restore
+    - class:jev_down
+    - class:eight_am_list
+    - class:approved_post
