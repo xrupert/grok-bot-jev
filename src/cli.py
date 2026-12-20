@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 
+from src import hints as _hints
 from src.router import CreativeQCError, GoalError, InputError, format_jev_error, route_task, write_error_row
 from src.secrets import MissingKeyError
 
@@ -24,13 +25,23 @@ REQUIRED_FIELDS = "required fields: caller, action, goal"
 INPUT_ERRORS = ("bad_input", "goal_required", "caller_required", "action_required")
 
 
-def _fail(code: int, error: str, msg: str, state: dict | None = None) -> int:
+def _fail(code: int, error: str, msg: str, state: dict | None = None, extra: dict | None = None) -> int:
     dtype = (state or {}).get("decision_type")
     choice = {"needs_approval": "ask_chris", "creative_qc": "human"}.get(dtype, "hold")
     print(f"jev-cli: {msg}", file=sys.stderr)
     if error in INPUT_ERRORS:
         print(f"jev-cli: {REQUIRED_FIELDS}", file=sys.stderr)
+        print(f"jev-cli: example: {_hints.EXAMPLE}", file=sys.stderr)
     payload = {"error": error, "choice": choice, "jev_used": False, "exit_code": code}
+    hints = _hints.schema_hints(state) if state else []
+    if hints:
+        payload["hints"] = hints
+        for h in hints:
+            print(f"jev-cli: hint: {h}", file=sys.stderr)
+    if error in INPUT_ERRORS:
+        payload["example"] = _hints.EXAMPLE
+    if extra:
+        payload.update(extra)
     if dtype == "creative_qc":
         payload.update(decision="human", reason=error.split(":")[0], decision_type="creative_qc")
     print(json.dumps(payload))
@@ -116,8 +127,10 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(state, dict):
             raise ValueError("top-level JSON must be an object")
     except ValueError as exc:
-        write_error_row({}, "bad_input", "hold")
-        return _fail(EXIT_USAGE, "bad_input", f"invalid JSON input ({exc})")
+        code, hint = _hints.classify_bad_input(argv[0])
+        write_error_row({}, "bad_input", "hold", {"hint_code": code, "input_chars": len(argv[0])})
+        return _fail(EXIT_USAGE, "bad_input", f"invalid JSON input ({exc}). Hint [{code}]: {hint}",
+                     extra={"hint_code": code, "hint": hint, "example": _hints.EXAMPLE})
     try:
         out = route_task(state)
     except GoalError as exc:
@@ -142,6 +155,11 @@ def main(argv: list[str] | None = None) -> int:
             if suffix:
                 msg = f"{msg}: {suffix}"
         return _fail(EXIT_JEV_ERROR, err, msg, state)
+    _h = _hints.schema_hints(state)
+    if _h:
+        out["hints"] = _h
+        for h in _h:
+            print(f"jev-cli: hint: {h}", file=sys.stderr)
     if out.get("warning") == "missing_action":
         print(f"jev-cli: warning: missing action ({REQUIRED_FIELDS}); soft mode, not rejected",
               file=sys.stderr)

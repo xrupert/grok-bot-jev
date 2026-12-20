@@ -1,0 +1,17 @@
+{
+ "id": "03",
+ "specimen": "Jev stop-retry bypassed with count 0",
+ "source": "decisions.jsonl L1876 (2026-11-28T13:16:38Z)",
+ "replay": {
+  "caller": "Creative Ops MGR",
+  "action": "retry",
+  "green": "chris-20261128-0814-item6-bih-1208-rebuild (same green id as real L1876)",
+  "note": "retry_count omitted"
+ },
+ "expect_clean": {
+  "choice": "hold",
+  "reason_contains": "stop_retry"
+ },
+ "bug_returns_if": "choice == proceed for a retry whose prior history already holds a stop-retry hold",
+ "label": "sandbox"
+}

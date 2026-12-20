@@ -6,6 +6,8 @@ import hashlib
 import json
 import time
 
+from src import history as _history
+from src import hints as _hints
 from src.config import gate_mode, load_config, resolve_decisions_path, resolve_log_path
 from src.jev_client import DEFAULT_TIMEOUT_S, JevTimeout, system_one
 from src import cost as _cost
@@ -253,7 +255,10 @@ def extract_goal(state: dict[str, Any]) -> str:
     for v in (state.get("goal"), ctx.get("goal"), state.get("raw")):
         if isinstance(v, str) and v.strip():
             return v.strip()
-    raise GoalError("goal is required: set context.goal (or goal) to a non-empty string under 300 chars")
+    seen = sorted(k for k in state if k not in ("context",))
+    extra = [h for h in _hints.schema_hints(state) if "goal field" in h]
+    raise GoalError("goal is required: set context.goal (or goal) to a non-empty string under 300 chars. "
+                    f"Fields seen: {', '.join(seen) or 'none'}." + ((" " + extra[0]) if extra else ""))
 
 
 def extract_action(state: dict[str, Any]) -> str:
@@ -329,6 +334,11 @@ def decide(dtype: str, green: Any, jev_action: str, conf: Any, conf_min: float =
     return decide_ex(dtype, green, jev_action, conf, conf_min, floor, registry)[0]
 
 
+def _now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
 def key_present() -> bool:
     """True if TYPESAFE_API_KEY is in env or the box keyring. Bool only; never returns,
     prints or logs the value."""
@@ -377,13 +387,15 @@ def base_row(state: dict[str, Any], gate: str = "") -> dict[str, Any]:
     return row
 
 
-def write_error_row(state: dict[str, Any], error: str, choice: str | None = None) -> None:
+def write_error_row(state: dict[str, Any], error: str, choice: str | None = None, extra: dict[str, Any] | None = None) -> None:
     """For CLI paths that fail before route_task can build a row (bad goal, bad input)."""
     try:
         cfg = load_config()
         dec_path = resolve_decisions_path(cfg)
         row = base_row(state if isinstance(state, dict) else {}, "")
         row.update(error=error, reason=error, acted_on="fail_closed", choice=choice, latency_ms=0)
+        if extra:
+            row.update({k: v for k, v in extra.items() if k in ("hint_code", "input_chars", "hints")})
         stamp_committed(row)
         log_run(dec_path, row)
     except Exception:
@@ -402,7 +414,8 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
         goal = extract_goal(state)
     except GoalError:
         write_error_row(state, "goal_required",
-                        "ask_chris" if state.get("decision_type") == "needs_approval" else "hold")
+                        "ask_chris" if state.get("decision_type") == "needs_approval" else "hold",
+                        {"hints": _hints.schema_hints(state)[:3]})
         raise
     fields_mode = required_fields_mode(cfg)
     if not caller_present(state):
@@ -441,6 +454,9 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
 
     def _write(acted: str | None = None, **kw):
         row.update(kw)
+        # Stamp ts from the same clock the history check uses, so a hold row written
+        # after a missing-log hold is visible to the next retry (not treated as future).
+        row.setdefault("ts", _now().isoformat())
         row["latency_ms"] = int((time.monotonic() - t0) * 1000)
         # t3123s12587: estimates are a pre-check only; committed_cents is the actual cost
         # this row counts toward the cap (0 when there was no Jev cost).
@@ -491,6 +507,58 @@ def route_task(state: dict[str, Any]) -> dict[str, Any]:
             choice, acted_on = baseline, "old"
         out = _out(action="skipped", reason=miss, choice=choice, acted_on=acted_on, error=miss)
         _write(choice=choice, acted_on=acted_on, error=miss, reason=miss)
+        return out
+
+    # A3 (2026-12-03, t4033u sandbox, R2): stop-retry reads its own history. Placement is after
+    # the cost-cap and key/caller precheck and before the Jev call. When this green already has a
+    # stop_retry hold in the window, any action is held except the terminal allowlist (publish,
+    # schedule, first render). Action text is normalised before the allowlist compare. A missing
+    # decisions.jsonl fails closed under enforce for non-terminal calls (stop_retry_history_missing).
+    # Unreadable files fail closed (stop_retry_history_unreadable). 0 or negative
+    # max_retries_same_error is invalid and treated as 1, with a warning. No Jev call, $0.
+    hist_hold = []
+    hist_unreadable = ""
+    hist_missing = ""
+    _act = extract_action(state)
+    _hkey = _history.retry_key({"action": _act, "green_id": gid or "", "green": green})
+    consult = gate != "off" and bool(_hkey[1])
+    if consult:
+        try:
+            _hwin = _history.window_hours((cfg.get("limits") or {}).get(
+                "stop_retry_window_hours", _history.DEFAULT_WINDOW_HOURS))
+            hist_hold = _history.prior_stop_holds(dec_path, _hkey, _now(), _hwin)
+        except _history.HistoryUnreadable as exc:
+            hist_unreadable = str(exc)
+        except _history.HistoryMissing as exc:
+            hist_missing = str(exc)
+        except _history.HistoryConfigError as exc:
+            hist_unreadable = str(exc)
+    _threshold = _history.hold_threshold((cfg.get("limits") or {}).get("max_retries_same_error", 1))
+    _blocked = False
+    _reason = ""
+    if hist_missing or hist_unreadable:
+        if not _history.is_unambiguous_terminal(_act):
+            _blocked = True
+            _reason = "stop_retry_history_missing" if hist_missing else "stop_retry_history_unreadable"
+    elif consult and len(hist_hold) >= _threshold and not _history.is_terminal_action(_act, hist_hold):
+        _blocked = True
+        _reason = "stop_retry_history"
+    if _blocked:
+        n_prior = len(hist_hold)
+        if _reason == "stop_retry_history_missing":
+            detail = f"stop_retry_history: decisions.jsonl is missing ({hist_missing}); fail closed"
+        elif _reason == "stop_retry_history_unreadable":
+            detail = f"stop_retry_history: decisions.jsonl unreadable ({hist_unreadable}); fail closed"
+        else:
+            detail = (f"stop_retry_history: {n_prior} prior hold(s) for this green in the window; "
+                      "send a new recorded green or change the approach")
+        if gate == "enforce":
+            choice, acted_on = "hold", "history"
+        else:
+            choice, acted_on = baseline, "old"
+        out = _out(action="stop_retry", reason=detail, choice=choice, jev_choice="hold", acted_on=acted_on,
+                   gate_reason=_reason, prior_holds=n_prior)
+        _write(choice, choice="hold", acted_on=acted_on, reason=_reason, cost_reason="no_jev_call")
         return out
 
     jstate = dict(state)

@@ -43,6 +43,9 @@ class Base(unittest.TestCase):
                     "logging": {"path": str(Path(self.tmp.name) / "runs.jsonl"),
                                 "decisions_path": str(Path(self.tmp.name) / "decisions.jsonl")},
                     "gate": "log_only"}
+        # R2: an empty decisions file models a deployed log (readable first-run).
+        # Tests that cover a missing file unlink it first.
+        Path(self.cfg["logging"]["decisions_path"]).write_text("", encoding="utf-8")
         p = mock.patch.object(router, "load_config", lambda: dict(self.cfg))
         p.start(); self.addCleanup(p.stop)
         # 2026-11-16 Engineer: tests never read the real box keyring (Fix 2 precheck).

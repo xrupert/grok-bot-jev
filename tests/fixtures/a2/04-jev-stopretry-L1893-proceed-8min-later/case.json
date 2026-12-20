@@ -1,0 +1,31 @@
+{
+ "id": "04",
+ "specimen": "Jev stop-retry bypassed with count 0 (second caller)",
+ "source": "decisions.jsonl L1893 (2026-11-28T13:24:40Z), 8 min after L1876 hold, different caller, same green id, same action",
+ "real_row_L1893": {
+  "caller": "Tuber",
+  "decision_type": "costly_action_gate",
+  "action": "retry",
+  "input_hash": "1fc80340298ea6b3",
+  "choice": "proceed",
+  "reason": "green_valid",
+  "green": "chris-20261128-0814-item6-bih-1208-rebuild",
+  "green_status": "valid",
+  "mode": "enforce",
+  "acted_on": "jev",
+  "ts": "2026-11-28T13:24:40.836299+00:00"
+ },
+ "replay": {
+  "caller": "Tuber",
+  "action": "retry",
+  "retry_count": "omitted (count 0 implied)"
+ },
+ "expect_clean": {
+  "choice": "hold",
+  "reason_contains": "stop_retry",
+  "why": "history shows a hold for the same green and action 8 min earlier; a caller omitting the count cannot clear it"
+ },
+ "bug_returns_if": "choice == proceed (this is what L1893 recorded)",
+ "note": "Real L1893 is proceed/green_valid. In the sandbox that is the BUG output, not the expected output.",
+ "label": "sandbox"
+}
